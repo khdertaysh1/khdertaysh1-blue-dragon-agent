@@ -802,6 +802,18 @@ pub fn build_with_budget(
                 // The transcript still preserves these derived records. Under
                 // pressure avoid repeating native excerpts already indexed there.
                 if let Some(notes) = memory.as_object_mut() {
+                    if let Some(progress) = notes.get_mut("current_task_progress") {
+                        if let Some(files) = progress["files"].as_object_mut() {
+                            let total = files.len();
+                            let keep = if level >= 5 { 1 } else { 3 };
+                            if total > keep {
+                                let retained =
+                                    std::mem::take(files).into_iter().take(keep).collect();
+                                *files = retained;
+                                progress["file_index_partial"] = json!(true);
+                            }
+                        }
+                    }
                     if let Some(history) = notes.remove("historical_native_evidence") {
                         if let Some(rows) = history["file_receipts"]
                             .as_array()

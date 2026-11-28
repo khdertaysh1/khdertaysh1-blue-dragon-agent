@@ -824,7 +824,7 @@ impl Agent {
     }
     fn all_definitions(&self) -> Value {
         let mut definitions = tools::definitions().as_array().cloned().unwrap_or_default();
-        definitions.push(json!({"type":"function","function":{"name":"update_plan","description":"Record at most 20 task steps. A completed step is a model claim, not execution evidence. Only one in_progress step.","parameters":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed"]}},"required":["title","status"],"additionalProperties":false}}},"required":["steps"],"additionalProperties":false}}}));
+        definitions.push(json!({"type":"function","function":{"name":"update_plan","description":"Track up to 20 requested outcomes. Revise the plan as items are discovered; retain completed outcomes with current-request evidence IDs and blocked outcomes with a reason. Status is model-reported. Only one step can be in_progress.","parameters":{"type":"object","properties":{"steps":{"type":"array","items":{"type":"object","properties":{"title":{"type":"string"},"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"evidence_ids":{"type":"array","maxItems":8,"items":{"type":"string"}},"blocker":{"type":"string","maxLength":500}},"required":["title","status"],"additionalProperties":false}}},"required":["steps"],"additionalProperties":false}}}));
         definitions.push(crate::tool_selection::definition());
         definitions.extend(self.mcp.definitions());
         definitions.push(crate::mcp::resource_definition());
@@ -877,6 +877,7 @@ impl Agent {
             return json!({"mode":"completion_review","state":"no_recorded_mission"});
         };
         let mut view = mission.report();
+        view["plan"] = json!(self.session.plan);
         view["criteria"] = json!(self.session.task_checks.checks);
         if let Some(request) = self.session.messages.get(mission.turn_message_index) {
             if request["role"] == "user" {
@@ -1659,6 +1660,7 @@ impl Agent {
         let mut include_guide_body = true;
         let mut offer_guide = guide.is_none() && !guides.is_empty();
         let mut completion_reviews = 0;
+        let mut plan_review_used = false;
         let mut fresh_reviews = 0;
         let mut invalid_arguments = std::collections::BTreeMap::<String, usize>::new();
         let mut unresolved_arguments = std::collections::BTreeSet::new();
@@ -1813,16 +1815,19 @@ impl Agent {
                     .plan
                     .steps
                     .iter()
-                    .all(|s| s.status == "completed")
+                    .all(|s| matches!(s.status.as_str(), "completed" | "blocked"))
                 && self.session.mission.as_mut().is_some_and(|m| {
-                    m.begin_completion_review(
-                        self.session.task_checks.checks.is_empty()
-                            && self
-                                .loop_guard
-                                .saved_responses()
-                                .iter()
-                                .any(|r| r["later_read"].is_object()),
-                    )
+                    (compare_runs
+                        && crate::report_quotes::requested(prompt)
+                        && m.review_saved_changes())
+                        || m.begin_completion_review(
+                            self.session.task_checks.checks.is_empty()
+                                && self
+                                    .loop_guard
+                                    .saved_responses()
+                                    .iter()
+                                    .any(|r| r["later_read"].is_object()),
+                        )
                 });
             if mission_review {
                 self.session.messages.push(json!({"role":"user","content":
@@ -1969,6 +1974,11 @@ impl Agent {
                         "recent_evidence_refs":active().take(8).map(|o|&o.id).collect::<Vec<_>>()})
                 };
                 let mut memory = json!({"derived_continuity_checkpoint":checkpoint,"historical_native_evidence":historical_native_evidence,"enforced_scope":self.session.scope,"historical_project_notes":historical,"acceptance_checks":self.check_status(),"automatic_browser_indexes":active().filter(|o|o.tool=="browser_url_inspection").map(|o|o.message_index).collect::<Vec<_>>(),"plan":self.session.plan,"findings":self.session.findings.iter().rev().filter(|f|task_start==0 || f.evidence_ids.iter().all(|id|active_ids.contains(id.as_str())) && !f.evidence_ids.is_empty()).take(8).collect::<Vec<_>>(),"recent_observations":active().take_while(|o|o.message_index>turn_start).take(12).collect::<Vec<_>>()});
+                if !actions.is_empty() && !explain_first {
+                    if let Some(mission) = &self.session.mission {
+                        memory["current_task_progress"] = mission.progress(8);
+                    }
+                }
                 if let Some(snapshot) = actions.iter().rev().find(|a| {
                     a["browser_action"] == "snapshot"
                         && a["ok"] == true
@@ -2055,6 +2065,9 @@ impl Agent {
                     &self.session.messages
                 };
                 let mut briefing = crate::reasoning::briefing(prompt).to_owned();
+                if !actions.is_empty() && !explain_first && !structured {
+                    briefing.push_str(" Use the current task plan and native receipts to account for each requested output, including newly discovered items. A save is not a disk read. A read range or zero matches on a page does not prove whole-file absence. When the requested datum is missing, report its absence or unknown coverage; never substitute a nearby value. Preserve independent outcomes and state the exact remaining blocker. Do not replay observed actions just to write a report.");
+                }
                 if compare_runs {
                     briefing.push_str(" For the required before/after comparison, register an executable assertion that exits nonzero on incorrect values; printing values alone cannot test them. Use workspace-root-relative imports. If an agent-chosen check cannot run and a diagnostic reveals the correct invocation, replace the broken declaration with set_task_checks preserving all requested cases, then run the new exact command on the unchanged source. Retain any user-mandated command. Rerun the same checks after editing. Cite the final disk read when quoting the changed line.");
                 }
@@ -2725,6 +2738,30 @@ impl Agent {
                     }
                     return Err(crate::provider_contract::incomplete("empty_response", ""));
                 }
+                let pending_plan = self
+                    .session
+                    .plan
+                    .steps
+                    .iter()
+                    .any(|s| matches!(s.status.as_str(), "pending" | "in_progress"));
+                let updated_plan = actions
+                    .iter()
+                    .any(|a| a["tool"] == "update_plan" && a["ok"] == true);
+                if updated_plan
+                    && pending_plan
+                    && !plan_review_used
+                    && !report_recovery
+                    && !user_denied_action
+                    && !explain_first
+                    && !structured
+                    && resumed.is_none()
+                    && step + 2 < step_limit
+                {
+                    plan_review_used = true;
+                    self.session.messages.push(json!({"role":"user","content":"Your current plan still lists open deliverables. Compare them with the original request and existing native results. Update their status if already observed. Finish independent permitted work or mark a blocker with its reason. Do not repeat completed or unknown-effect actions. A plan status is a model assessment."}));
+                    self.persist()?;
+                    continue 'steps;
+                }
                 if resumed.is_none() {
                     if let Some(ids) = crate::report_quotes::source_error(
                         &self.session,
@@ -2954,20 +2991,50 @@ impl Agent {
                         json!(windows)
                     )));
                 }
-                if budget_report {
+                if budget_report
+                    || (compare_runs
+                        && self
+                            .session
+                            .mission
+                            .as_ref()
+                            .is_some_and(|m| m.checks_met_since_step.is_some()))
+                {
                     if let Some(m) = &self.session.mission {
+                        if compare_runs {
+                            if let Some(id) = m.registration_id().filter(|id| !answer.contains(id))
+                            {
+                                answer.push_str(&format!("\nCheck registration: {id}"));
+                            }
+                        }
                         let receipt = m.command_receipt(
                             &self.session.task_checks,
                             prompt
                                 .chars()
                                 .any(|c| ('\u{0600}'..='\u{06ff}').contains(&c)),
                         );
-                        if !receipt.is_empty() {
+                        if !receipt.is_empty() && !answer.contains(&receipt) {
                             answer.push('\n');
                             answer.push_str(&receipt);
                         }
                     }
                 }
+                if updated_plan {
+                    let unresolved = self
+                        .session
+                        .plan
+                        .steps
+                        .iter()
+                        .filter(|s| s.status != "completed")
+                        .collect::<Vec<_>>();
+                    if !unresolved.is_empty() {
+                        self.completion_state = "needs_verification".into();
+                        answer.push_str(&format!(
+                            "\nOutstanding plan items (model-reported): {}",
+                            json!(unresolved)
+                        ));
+                    }
+                }
+                message["content"] = json!(answer);
                 if compare_runs && crate::report_quotes::requested(prompt) {
                     let mut reads = std::collections::BTreeMap::new();
                     for action in actions.iter() {
@@ -3389,7 +3456,11 @@ impl Agent {
                             } else if name == "update_plan" {
                                 (|| -> Result<Value> {
                                     let steps = serde_json::from_value(args["steps"].clone())?;
-                                    self.session.plan.replace(steps)?;
+                                    self.session.plan.replace_from_turn(
+                                        steps,
+                                        &self.session.observations,
+                                        turn_start,
+                                    )?;
                                     Ok(json!({"ok":true,"plan":self.session.plan}))
                                 })()
                             } else if name == "vision_status" {
@@ -4632,8 +4703,11 @@ fn is_text_tool_envelope(text: &str) -> bool {
         .into_iter::<Value>()
         .all(|result| {
             result.is_ok_and(|value| {
-                value.as_object().is_some_and(|object| object.len() == 2)
-                    && value["tool"].is_string()
+                value.as_object().is_some_and(|object| {
+                    object.len() == 2
+                        || (object.len() == 3
+                            && object.get("requestor").and_then(Value::as_str) == Some("assistant"))
+                }) && value["tool"].is_string()
                     && value["args"].is_object()
             })
         })
@@ -4934,8 +5008,40 @@ mod tests {
     }
 
     #[test]
+    fn premature_final_keeps_independent_plan_work_and_reports_blocker() {
+        let blocked = json!({"title":"Inspect missing input","status":"blocked","blocker":"Input unavailable"});
+        let plan = |status: &str| json!({"steps":[blocked,{"title":"Inspect second input","status":status}]});
+        let (mut agent, workspace, _state, server) = scripted_agent(vec![
+            tool_call("plan", "update_plan", plan("pending")),
+            completion(json!({"role":"assistant","content":"Stopped."})),
+            tool_call("read", "read_file", json!({"path":"available.txt"})),
+            tool_call("done", "update_plan", plan("completed")),
+            completion(json!({"role":"assistant","content":"Second input inspected."})),
+        ]);
+        std::fs::write(workspace.path().join("available.txt"), "available").unwrap();
+        agent
+            .turn("Work through the inputs in the plan and account for each outcome.")
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[2]["messages"]
+            .to_string()
+            .contains("still lists open deliverables"));
+        let mission = agent.mission_report();
+        assert!(mission["task_progress"]["files"]["available.txt"]["read"].is_string());
+        assert_eq!(
+            agent.session.last_report["task_status"],
+            "needs_verification"
+        );
+        assert!(agent.session.messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("Input unavailable"));
+    }
+
+    #[test]
     fn text_tool_envelope_pair_recovers_to_answer() {
-        let envelope = r#"{"tool":"browser","args":{}}"#;
+        let envelope = r#"{"tool":"browser","args":{},"requestor":"assistant"}"#;
         let malformed = json!({"role":"assistant","content":format!("{envelope}\n{envelope}")});
         let answer = json!({"role":"assistant","content":"Course names are unavailable."});
         let (mut agent, _work, _state, server) =
@@ -5119,6 +5225,8 @@ mod tests {
             .replace(vec![crate::plan::Step {
                 title: "prior step".into(),
                 status: "pending".into(),
+                evidence_ids: vec![],
+                blocker: String::new(),
             }])
             .unwrap();
         agent.turn("كمل").unwrap();
