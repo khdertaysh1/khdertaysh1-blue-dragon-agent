@@ -81,13 +81,14 @@ struct Facts {
     clicks: Vec<String>,
     commands: Vec<String>,
     pending_click: Option<usize>,
+    evaluations: Vec<String>,
     limited: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct Request {
     field: Option<String>,
     network: bool,
-    interaction: bool,
     commands: bool,
     scripts_only: bool,
 }
@@ -149,18 +150,12 @@ impl Request {
             .any(|s| lower.contains(s));
         let network =
             reporting && (lower.contains("http status") || lower.contains("response status"));
-        let interaction = reporting
-            && lower.contains("click")
-            && (lower.contains("preview")
-                || lower.contains("dialog")
-                || lower.contains("post-click"));
         let commands = reporting
             && lower.contains("exit code")
             && (lower.contains("rerun") || lower.contains("before and after"));
-        (field.is_some() || network || interaction || commands).then(|| Self {
+        (field.is_some() || network || commands).then(|| Self {
             field,
             network,
-            interaction,
             commands,
             scripts_only: lower.contains("javascript") || lower.contains("each script"),
         })
@@ -169,7 +164,7 @@ impl Request {
     pub fn factual_answer(&self, prompt: &str) -> bool {
         let lower = prompt.to_lowercase();
         (self.field.is_some()
-            || ((self.network || self.interaction)
+            || (self.network
                 && ![
                     "header",
                     "cookie",
@@ -243,12 +238,8 @@ impl Request {
             }
             lines.extend(facts.traffic);
         }
-        if self.interaction {
-            if facts.clicks.is_empty() {
-                lines.push("Click and later page state: unverified".into());
-            }
-            lines.extend(facts.clicks);
-        }
+        lines.extend(facts.clicks);
+        lines.extend(facts.evaluations);
         if self.commands {
             if facts.commands.is_empty() {
                 lines.push("Command exit: unverified".into());
@@ -391,6 +382,16 @@ impl Facts {
             self.pending_click = None;
         }
         if failed {
+            if a == "evaluate" {
+                let reason = r["error"]
+                    .as_str()
+                    .or(r["execution_status"].as_str())
+                    .unwrap_or("unverified");
+                self.evaluations.push(format!(
+                    "Evaluation unavailable [{id}]: {}",
+                    reason.chars().take(240).collect::<String>()
+                ));
+            }
             if a == "click" {
                 self.clicks.push(format!(
                     "Click {} · {} [{}]",
@@ -437,15 +438,22 @@ impl Facts {
                     args["selector"]
                 ));
             }
-            "evaluate" if self.pending_click.is_some() && r["result"].is_object() => {
+            "evaluate" if r["ok"] == true && r.get("result").is_some() => {
                 let value = &r["result"];
-                if value.to_string().len() <= 1024 {
-                    let i = self.pending_click.take().unwrap();
+                let rendered = value.to_string();
+                if rendered.len() > 4096 {
+                    self.limited = true;
+                    self.evaluations
+                        .push(format!("Evaluation result exceeds report limit [{id}]"));
+                } else if let Some(i) = self.pending_click.take() {
                     let prefix_len = self.clicks[i].len() - " · later state unverified".len();
                     self.clicks[i].truncate(prefix_len);
                     self.clicks[i].push_str(&format!(
                         "; later evaluation returned {value} [{id}] (temporal observation only)"
                     ));
+                } else {
+                    self.evaluations
+                        .push(format!("Evaluation returned {value} [{id}]"));
                 }
             }
             _ => {}
@@ -464,6 +472,33 @@ mod tests {
             id,
         );
     }
+    #[test]
+    fn standalone_dom_observation_survives_a_prohibition_on_clicks() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = crate::session::new(root.path(), "fixture");
+        let input =
+            json!({"action":"evaluate","expression":"document.querySelector('dialog').open"});
+        let result = json!({"ok":true,"result":false});
+        session.messages.push(json!({"role":"assistant","tool_calls":[{"id":"dom","function":{"name":"browser","arguments":input.to_string()}}]}));
+        let obs = crate::reasoning::observe(1, "browser", &result);
+        let id = obs.id.clone();
+        session.observations.push(obs);
+        session
+            .messages
+            .push(json!({"role":"tool","tool_call_id":"dom","content":result.to_string()}));
+        for prompt in [
+            "Return whether the dialog is open. Cite evidence. Do not click.",
+            "Report the observed value.",
+        ] {
+            let request = Request::parse(prompt).unwrap_or_default();
+            let report = request.render(&session, 0).unwrap();
+            assert!(report.contains("false") && report.contains(&id), "{report}");
+            assert!(!report.contains("Click"), "{report}");
+            assert!(!request.factual_answer(prompt));
+            assert!(request.render(&session, 1).is_none());
+        }
+    }
+
     #[test]
     fn metadata_claims_bind_tool_full_input_pointer_value_and_turn() {
         let root = tempfile::tempdir().unwrap();

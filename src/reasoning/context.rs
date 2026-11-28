@@ -150,6 +150,14 @@ fn compact(content: &str, cap: usize, index: usize) -> String {
     }
     if parsed["untrusted_web_content"] == true && parsed["ok"] == true {
         let result = &parsed["result"];
+        // Preserve a bounded evaluation as one complete JSON value. A prefix of
+        // its wrapper can otherwise drop the value while retaining its type.
+        if parsed["evaluated_type"].is_string()
+            && parsed.get("result").is_some()
+            && result.to_string().len() <= cap.min(4096)
+        {
+            selected.insert("untrusted_evaluation_result".into(), result.clone());
+        }
         if result["entries"].is_array() && result.get("ring_entries_omitted").is_some() {
             if let Ok(page) = crate::network_history::page(result, None, 0, 2) {
                 selected.insert("network_preview".into(), page);
@@ -1385,6 +1393,17 @@ mod tests {
             assert_eq!(view["evaluated_boolean"], value);
         }
     }
+    #[test]
+    fn compact_evaluation_preserves_nested_values_only_when_they_fit() {
+        let value = json!({"buttons":["circle.svg","triangle.svg"],"open":false,"image":null});
+        let packet = json!({"ok":true,"untrusted_web_content":true,"evaluated_type":"object","padding":"p".repeat(2000),"result":value});
+        let render = |cap| {
+            serde_json::from_str::<Value>(&super::compact(&packet.to_string(), cap, 8)).unwrap()
+        };
+        assert_eq!(render(256)["untrusted_evaluation_result"], value);
+        assert!(render(16).get("untrusted_evaluation_result").is_none());
+    }
+
     #[test]
     fn window_compaction_preserves_source_text_not_just_json_metadata() {
         let code = "export function vulnerableRead(user, record) { return record.value; }\nexport function protectedRead(user, record) { if (user.id !== record.owner) throw new Error(\"denied\"); return record.value; }\n";
