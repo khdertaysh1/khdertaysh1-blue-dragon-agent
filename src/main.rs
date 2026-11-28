@@ -24,6 +24,7 @@ mod mcp_protocol;
 mod mission;
 mod models;
 mod network_history;
+mod observed_report;
 mod operator;
 mod plan;
 mod project;

@@ -1,0 +1,593 @@
+//! A final-answer boundary for observable facts. Model prose never supplies a
+//! field value, status, command result or post-action observation in this view.
+use crate::{reasoning::claims, session::Session};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+/// The model can nominate scalar facts from any tool without supplying the
+/// surrounding prose as proof. The rendered subject is the audited invocation.
+/// These are observations at the time of the call, including for MCP/delegates;
+/// a value returned by a tool does not establish real-world causality.
+pub(crate) fn checked_claims(session: &Session, start: usize, answer: &str) -> Option<String> {
+    if !answer.contains("\"blue_dragon_claims\"") {
+        return None;
+    }
+    let body = answer
+        .trim()
+        .strip_prefix("```json")
+        .and_then(|v| v.strip_suffix("```"))
+        .unwrap_or(answer)
+        .trim();
+    let envelope: Value = serde_json::from_str(body).ok()?;
+    let claims = envelope.get("blue_dragon_claims")?.as_array()?;
+    if claims.is_empty() || claims.len() > 32 {
+        return Some("Unverified report: expected 1–32 recorded observations.".into());
+    }
+    let mut lines = Vec::new();
+    for claim in claims {
+        let id = claim["id"].as_str().unwrap_or("");
+        let pointer = claim["pointer"].as_str().unwrap_or("");
+        let current = session
+            .observations
+            .iter()
+            .any(|o| o.id == id && o.message_index > start);
+        let evidence = current
+            .then(|| crate::audit::paired_request_for(session, id).ok())
+            .flatten();
+        let valid = evidence.filter(|(name, args, r)| {
+            name == claim["tool"].as_str().unwrap_or("")
+                && claim["input"].is_object()
+                && args == &claim["input"]
+                && pointer.starts_with('/')
+                && pointer.len() <= 256
+                && !claims::is_historical(r)
+                && !claims::unverified_execution(r)
+                && claim.get("equals").is_some_and(|v| {
+                    !v.is_null()
+                        && !v.is_array()
+                        && !v.is_object()
+                        && v.to_string().len() <= 512
+                        && r.pointer(pointer) == Some(v)
+                })
+        });
+        if let Some((name, args, result)) = valid {
+            // The evidence ID binds the full arguments. Include the ordinary target
+            // for readability without republishing arbitrary MCP inputs or cookies.
+            let target = args
+                .get("path")
+                .or_else(|| args.get("selector"))
+                .or_else(|| args.get("program"))
+                .or_else(|| args.get("action"));
+            lines.push(format!(
+                "[{id}] {name} {} {pointer} = {}",
+                target.map(Value::to_string).unwrap_or_default(),
+                result.pointer(pointer)?
+            ));
+        } else {
+            lines.push(format!(
+                "Claim {}: unverified (no matching current tool/input/property/value)",
+                lines.len() + 1
+            ));
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+#[derive(Default)]
+struct Facts {
+    files: BTreeMap<String, String>,
+    saves: BTreeMap<String, String>,
+    traffic: Vec<String>,
+    clicks: Vec<String>,
+    commands: Vec<String>,
+    pending_click: Option<usize>,
+    limited: bool,
+}
+
+pub(crate) struct Request {
+    field: Option<String>,
+    network: bool,
+    interaction: bool,
+    commands: bool,
+    scripts_only: bool,
+}
+
+impl Request {
+    pub fn parse(prompt: &str) -> Option<Self> {
+        let lower = prompt.to_lowercase();
+        if ![
+            "report",
+            "return",
+            "read ",
+            "extract",
+            "value",
+            "evidence",
+            "what is",
+            "قيمة",
+            "اقرأ",
+            "اقرألي",
+            "تقرير",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+        {
+            return None;
+        }
+        let words = prompt
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>();
+        let field = words.iter().enumerate().find_map(|(i, w)| {
+            let previous = i
+                .checked_sub(1)
+                .and_then(|j| words.get(j))
+                .map(|s| s.to_ascii_lowercase());
+            let next = words.get(i + 1).map(|s| s.to_ascii_lowercase());
+            let named = matches!(
+                previous.as_deref(),
+                Some("field" | "key" | "after" | "الحقل" | "حقل")
+            ) || (w.contains('_')
+                && w.chars()
+                    .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()));
+            let identifier = ![
+                "is", "the", "a", "and", "or", "of", "in", "from", "named", "called", "value",
+                "for", "to",
+            ]
+            .contains(&w.to_ascii_lowercase().as_str())
+                && w.len() <= 80
+                && w.starts_with(|c: char| c.is_ascii_alphabetic())
+                && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            (identifier
+                && named
+                && (matches!(next.as_deref(), Some("value" | "field" | "if"))
+                    || prompt.contains(&format!("{w}="))
+                    || matches!(previous.as_deref(), Some("field" | "key" | "الحقل" | "حقل"))))
+            .then(|| (*w).to_owned())
+        });
+        let reporting = ["report", "observed", "evidence", "تقرير", "الدليل", "الأدلة"]
+            .iter()
+            .any(|s| lower.contains(s));
+        let network =
+            reporting && (lower.contains("http status") || lower.contains("response status"));
+        let interaction = reporting
+            && lower.contains("click")
+            && (lower.contains("preview")
+                || lower.contains("dialog")
+                || lower.contains("post-click"));
+        let commands = reporting
+            && lower.contains("exit code")
+            && (lower.contains("rerun") || lower.contains("before and after"));
+        (field.is_some() || network || interaction || commands).then(|| Self {
+            field,
+            network,
+            interaction,
+            commands,
+            scripts_only: lower.contains("javascript") || lower.contains("each script"),
+        })
+    }
+
+    pub fn factual_answer(&self, prompt: &str) -> bool {
+        let lower = prompt.to_lowercase();
+        (self.field.is_some()
+            || ((self.network || self.interaction)
+                && ![
+                    "header",
+                    "cookie",
+                    "console",
+                    "quote",
+                    "excerpt",
+                    "thumbnail",
+                    "screenshot",
+                    "coverage",
+                    "expected",
+                    "reason",
+                    "why",
+                    "diagnos",
+                ]
+                .iter()
+                .any(|w| lower.contains(w))))
+            && !self.commands
+            && ![
+                "explain", "diagnos", "analy", "why ", "fix ", "اشرح", "حلل", "صلح",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
+    }
+
+    pub fn render(&self, session: &Session, start: usize) -> Option<String> {
+        let mut facts = Facts::default();
+        for obs in session
+            .observations
+            .iter()
+            .filter(|o| o.message_index > start)
+        {
+            if !matches!(
+                obs.tool.as_str(),
+                "read_file"
+                    | "read_file_window"
+                    | "browser"
+                    | "web_fetch"
+                    | "run_command"
+                    | "edit_file"
+                    | "multi_edit_file"
+                    | "write_file"
+            ) {
+                continue;
+            }
+            if let Ok((name, args, r)) = crate::audit::paired_request_for(session, &obs.id) {
+                facts.observe(self.field.as_deref(), &name, &args, &r, &obs.id);
+            }
+        }
+        let mut lines = Vec::new();
+        if let Some(key) = &self.field {
+            for (file, result) in &facts.files {
+                lines.push(format!("{file} · {key}: {result}"));
+            }
+            for (file, save) in &facts.saves {
+                lines.push(format!("{file} · save: {save}"));
+            }
+            if lines.is_empty() {
+                lines.push(format!(
+                    "{key}: unverified (no paired disk read in this request)"
+                ));
+            }
+        }
+        if self.network {
+            if self.scripts_only {
+                facts
+                    .traffic
+                    .retain(|line| !line.starts_with("other resource "));
+            }
+            if facts.traffic.is_empty() {
+                lines.push("HTTP status: unverified for requested resources".into());
+            }
+            lines.extend(facts.traffic);
+        }
+        if self.interaction {
+            if facts.clicks.is_empty() {
+                lines.push("Click and later page state: unverified".into());
+            }
+            lines.extend(facts.clicks);
+        }
+        if self.commands {
+            if facts.commands.is_empty() {
+                lines.push("Command exit: unverified".into());
+            }
+            lines.extend(facts.commands);
+        }
+        if facts.limited {
+            lines.push("Output bounded; additional observations remain in the transcript.".into());
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+// Extract literal line assignments or top-level JSON members. The answer states
+// the scope of a negative result; arbitrary JavaScript is never evaluated here.
+fn field_fact(key: &str, content: &str, full: bool) -> String {
+    if !full {
+        return "unverified (partial read)".into();
+    }
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(content) {
+        return map
+            .get(key)
+            .map_or_else(|| "absent (top-level JSON field)".into(), |v| scalar(v));
+    }
+    let mut values = Vec::new();
+    for line in content.lines() {
+        let line = line.trim();
+        let line = line
+            .strip_prefix("//")
+            .or_else(|| line.strip_prefix('#'))
+            .unwrap_or(line)
+            .trim_start();
+        if let Some(value) = line
+            .strip_prefix(key)
+            .and_then(|s| s.trim_start().strip_prefix('='))
+        {
+            if value.starts_with('=') || value.starts_with('>') {
+                continue;
+            }
+            values.push(value.trim());
+        }
+    }
+    match values.as_slice() {
+        [] if content
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|w| w == key) =>
+        {
+            "unverified (name occurs outside a supported binding)".into()
+        }
+        [] => "absent (no literal field assignment in full read)".into(),
+        [v] => scalar(&json!(v)),
+        _ => "unverified (multiple assignments)".into(),
+    }
+}
+
+fn scalar(v: &Value) -> String {
+    if v.is_object() || v.is_array() || v.to_string().len() > 512 {
+        return "unverified (not a bounded scalar)".into();
+    }
+    v.to_string()
+}
+
+impl Facts {
+    fn observe(&mut self, key: Option<&str>, tool: &str, args: &Value, r: &Value, id: &str) {
+        if claims::is_historical(r) {
+            return;
+        }
+        let a = args["action"].as_str().unwrap_or("");
+        let path = args["path"].as_str();
+        let failed =
+            r["ok"] == false || r.get("error").is_some() || claims::unverified_execution(r);
+        if matches!(tool, "write_file" | "edit_file" | "multi_edit_file")
+            || (tool == "browser" && a == "save_response")
+        {
+            if r["saved_to_disk"] == true || r["execution_status"] == "unknown" {
+                if let Some(p) = path {
+                    self.files.remove(p);
+                    if r["saved_to_disk"] == true && !failed && r["path"] == p {
+                        let source = if a == "save_response" && r["source_url"].is_string() {
+                            format!(
+                                "{id} · response {} · request {}",
+                                r["source_url"], r["request_id"]
+                            )
+                        } else {
+                            id.into()
+                        };
+                        self.saves.insert(p.into(), source);
+                    } else {
+                        self.saves.remove(p);
+                    }
+                }
+                for command in &mut self.commands {
+                    if !command.ends_with("(historical)") {
+                        command.push_str(" (historical)");
+                    }
+                }
+            }
+            return;
+        }
+        if matches!(tool, "read_file" | "read_file_window") {
+            if let (Some(p), Some(k)) = (path, key) {
+                let full = tool == "read_file" || (r["byte_offset"] == 0 && r["eof"] == true);
+                let val = r["content"]
+                    .as_str()
+                    .filter(|_| !failed && r["path"] == p)
+                    .map_or_else(
+                        || "unverified (read unavailable)".into(),
+                        |text| field_fact(k, text, full),
+                    );
+                self.files.insert(p.to_owned(), format!("{val} [{id}]"));
+            }
+            return;
+        }
+        if tool == "run_command"
+            && !claims::unverified_execution(r)
+            && r["execution_status"] == "completed"
+            && r["exit_code"].is_i64()
+            && matches!(
+                r["command_outcome"].as_str(),
+                Some("success" | "nonzero_exit")
+            )
+        {
+            self.commands.push(format!(
+                "{} {} · exit {} [{}]",
+                args["program"], args["args"], r["exit_code"], id
+            ));
+            return;
+        }
+        if tool == "web_fetch" && !claims::unverified_execution(r) && r["status"].is_u64() {
+            self.traffic
+                .push(format!("{} · HTTP {} [{}]", args["url"], r["status"], id));
+        }
+        if tool != "browser" {
+            return;
+        }
+        if !matches!(
+            a,
+            "evaluate" | "snapshot" | "status" | "network" | "console"
+        ) {
+            self.pending_click = None;
+        }
+        if failed {
+            if a == "click" {
+                self.clicks.push(format!(
+                    "Click {} · {} [{}]",
+                    args["selector"],
+                    r["execution_status"].as_str().unwrap_or("unverified"),
+                    id
+                ));
+            }
+            return;
+        }
+        match a {
+            "network" => {
+                if let Ok(page) = crate::network_history::request_rows(&r["result"], 0, 128) {
+                    self.limited |= !page["next_offset"].is_null()
+                        || page["capture_entries_omitted"].as_u64().unwrap_or(0) > 0
+                        || page["ring_entries_omitted"].as_u64().unwrap_or(0) > 0;
+                    for row in page["requests"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|v| v["request_observed"] == true && v["url_complete"] == true)
+                    {
+                        let url = row["url"].as_str().unwrap_or("");
+                        let js = reqwest::Url::parse(url).ok().is_some_and(|u| {
+                            u.path().ends_with(".js") || u.path().ends_with(".mjs")
+                        }) || row["mime_type"]
+                            .as_str()
+                            .is_some_and(|v| v.contains("javascript"));
+                        let kind = if js { "script" } else { "other resource" };
+                        let status = row["status"]
+                            .as_u64()
+                            .map_or_else(|| "unverified".into(), |s| s.to_string());
+                        self.traffic.push(format!(
+                            "{kind} {} · request {} · HTTP {status} [{id}]",
+                            row["url"], row["request_id"]
+                        ));
+                    }
+                }
+            }
+            "click" if r["result"]["clicked"] == true => {
+                self.pending_click = Some(self.clicks.len());
+                self.clicks.push(format!(
+                    "Click {} [{id}] · later state unverified",
+                    args["selector"]
+                ));
+            }
+            "evaluate" if self.pending_click.is_some() && r["result"].is_object() => {
+                let value = &r["result"];
+                if value.to_string().len() <= 1024 {
+                    let i = self.pending_click.take().unwrap();
+                    let prefix_len = self.clicks[i].len() - " · later state unverified".len();
+                    self.clicks[i].truncate(prefix_len);
+                    self.clicks[i].push_str(&format!(
+                        "; later evaluation returned {value} [{id}] (temporal observation only)"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn read(f: &mut Facts, path: &str, body: &str, id: &str) {
+        f.observe(
+            Some("BUILD_TAG"),
+            "read_file",
+            &json!({"path":path}),
+            &json!({"path":path,"content":body}),
+            id,
+        );
+    }
+    #[test]
+    fn metadata_claims_bind_tool_full_input_pointer_value_and_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = crate::session::new(root.path(), "fixture");
+        let input = json!({"path":"sizes.txt"});
+        let result = json!({"bytes":17});
+        session.messages.push(json!({"role":"assistant","tool_calls":[{"id":"size","function":{"name":"file_info","arguments":input.to_string()}}]}));
+        let observation = crate::reasoning::observe(1, "file_info", &result);
+        let claim = json!({"id":observation.id,"tool":"file_info","input":input,"pointer":"/bytes","equals":17});
+        session.observations.push(observation);
+        session
+            .messages
+            .push(json!({"role":"tool","tool_call_id":"size","content":result.to_string()}));
+        let render = |c: &Value, start| {
+            checked_claims(
+                &session,
+                start,
+                &json!({"blue_dragon_claims":[c]}).to_string(),
+            )
+            .unwrap()
+        };
+        assert!(render(&claim, 0).contains("/bytes = 17"));
+        assert!(render(&claim, 1).contains("unverified"));
+        for (prop, value) in [
+            ("tool", json!("read_file")),
+            ("input", json!({"path":"other.txt"})),
+            ("pointer", json!("/size")),
+            ("equals", json!(18)),
+            ("id", json!("invented")),
+        ] {
+            let mut wrong = claim.clone();
+            wrong[prop] = value;
+            assert!(render(&wrong, 0).contains("unverified"));
+        }
+    }
+
+    #[test]
+    fn independent_file_outcomes_and_coverage() {
+        let mut f = Facts::default();
+        read(&mut f, "ok.js", "// BUILD_TAG=alpha", "E1");
+        read(&mut f, "absent.js", "console.log('alpha')", "E2");
+        f.observe(Some("BUILD_TAG"),"read_file_window",&json!({"path":"partial.js"}),&json!({"path":"partial.js","content":"prefix","byte_offset":0,"end_byte_offset":6,"eof":false}),"E3");
+        f.observe(
+            Some("BUILD_TAG"),
+            "read_file",
+            &json!({"path":"blocked.js"}),
+            &json!({"ok":false,"error":"missing"}),
+            "E4",
+        );
+        assert!(f.files["ok.js"].contains("alpha"));
+        assert!(f.files["absent.js"].contains("absent"));
+        assert!(f.files["partial.js"].contains("unverified"));
+        assert!(f.files["blocked.js"].contains("unverified"));
+    }
+    #[test]
+    fn status_is_bound_to_request_identity() {
+        let mut f = Facts::default();
+        f.observe(
+            None,
+            "browser",
+            &json!({"action":"network"}),
+            &json!({"ok":true,"result":{"entries":[
+            {"event":"request","request_id":"1","url":"https://test/a.js"},
+            {"event":"request","request_id":"2","url":"https://test/b.js"},
+            {"event":"response","request_id":"2","url":"https://test/b.js","status":404},
+            {"event":"response","request_id":"1","url":"https://test/a.js","status":200}]}}),
+            "E5",
+        );
+        assert!(f
+            .traffic
+            .iter()
+            .any(|line| line.contains("a.js") && line.contains("200") && !line.contains("404")));
+        assert!(f
+            .traffic
+            .iter()
+            .any(|line| line.contains("b.js") && line.contains("404")));
+    }
+    #[test]
+    fn only_later_observation_can_describe_post_click_state() {
+        let mut f = Facts::default();
+        let see = |f: &mut Facts, id: &str| {
+            f.observe(
+                None,
+                "browser",
+                &json!({"action":"evaluate"}),
+                &json!({"ok":true,"result":{"dialogOpen":true}}),
+                id,
+            )
+        };
+        see(&mut f, "E1");
+        f.observe(
+            None,
+            "browser",
+            &json!({"action":"click","selector":"button"}),
+            &json!({"ok":true,"result":{"clicked":true}}),
+            "E2",
+        );
+        assert!(f.clicks.last().unwrap().contains("unverified"));
+        see(&mut f, "E3");
+        assert!(f.clicks.last().unwrap().contains("E3"));
+        assert!(!f.clicks.last().unwrap().contains("E1"));
+    }
+    #[test]
+    fn later_edit_invalidates_previous_test_evidence() {
+        let mut f = Facts::default();
+        let run = |f: &mut Facts, id: &str| {
+            f.observe(
+                None,
+                "run_command",
+                &json!({"program":"node","args":["check.js"]}),
+                &json!({"execution_status":"completed","exit_code":0,"command_outcome":"success"}),
+                id,
+            )
+        };
+        run(&mut f, "E1");
+        f.observe(
+            None,
+            "edit_file",
+            &json!({"path":"checkout.js"}),
+            &json!({"saved_to_disk":true}),
+            "E2",
+        );
+        assert!(f.commands[0].contains("historical"));
+        run(&mut f, "E3");
+        assert!(!f.commands[1].contains("historical"));
+    }
+}
