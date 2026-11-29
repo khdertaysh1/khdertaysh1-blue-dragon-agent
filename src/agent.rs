@@ -1699,11 +1699,16 @@ impl Agent {
             ]
             .iter()
             .any(|order| instruction.contains(order));
+        let register_before_test = local_repair
+            && instruction.contains("set_task_checks")
+            && (instruction.contains("before the first test run")
+                || instruction.contains("before its first run"));
         let compare_runs = local_repair
             && (instruction.contains("baseline")
                 || instruction.contains("before editing")
                 || instruction.contains("before and after")
                 || instruction.contains("unchanged files")
+                || (register_before_test && instruction.contains("rerun"))
                 || instruction.contains("قبل التعديل"))
             && (instruction.contains("register")
                 || instruction.contains("set_task_checks")
@@ -3294,7 +3299,9 @@ impl Agent {
                     )
                 } else if let Some(blocker) = baseline_blocker {
                     Ok(blocker)
-                } else if register_first
+                } else if (register_first
+                    || (register_before_test
+                        && crate::mission::Mission::node_script(&guard_args).is_some()))
                     && name == "run_command"
                     && self.session.task_checks.checks.is_empty()
                 {
@@ -3484,9 +3491,26 @@ impl Agent {
                                     }
                                 }
                             } else if name == "set_task_checks" {
-                                self.session
-                                    .task_checks
-                                    .declare(&args, self.session.messages.len())
+                                let mismatch = self.session.mission.as_ref().and_then(|mission| {
+                                    args["checks"]
+                                        .as_array()?
+                                        .iter()
+                                        .filter(|c| c["tool"] == "run_command")
+                                        .find_map(|c| {
+                                            mission.saved_script_mismatch(&c["arguments"], |path| {
+                                                self.tools
+                                                    .local_file_path(path)
+                                                    .is_ok_and(|p| p.is_file())
+                                            })
+                                        })
+                                });
+                                if let Some(issue) = mismatch {
+                                    Ok(issue)
+                                } else {
+                                    self.session
+                                        .task_checks
+                                        .declare(&args, self.session.messages.len())
+                                }
                             } else if name == "recall_context" {
                                 if args["network_events"] == true {
                                     (|| -> Result<Value> {
@@ -5446,6 +5470,93 @@ mod tests {
             std::fs::read_to_string(root.path().join("demo.txt")).unwrap(),
             "const value = 42;"
         );
+    }
+
+    #[test]
+    fn mission_registers_saved_node_test_before_its_first_run() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let script = "import assert from 'node:assert/strict';\nconst output = {}; globalThis.document={querySelector:()=>output};\nawait import('./checkout.mjs');\nconsole.log(output.textContent); assert.equal(output.textContent,100);";
+        let wrong = json!({"program":"node","args":["test-checkout.mjs"],"timeout_seconds":30});
+        let right =
+            json!({"program":"node","args":["trial/test-checkout.mjs"],"timeout_seconds":30});
+        let declare = |arg: &Value| json!({"checks":[{"label":"copied checkout","tool":"run_command","arguments":arg,"field":"/exit_code","equals":0}]});
+        let (mut agent, root, _state, server) = scripted_agent(vec![
+            tool_call(
+                "save",
+                "write_file",
+                json!({"path":"trial/test-checkout.mjs","content":script}),
+            ),
+            tool_call("wrong", "set_task_checks", declare(&wrong)),
+            tool_call("premature", "run_command", wrong),
+            tool_call("register", "set_task_checks", declare(&right)),
+            tool_call("baseline", "run_command", right.clone()),
+            tool_call(
+                "fix",
+                "edit_file",
+                json!({"path":"trial/checkout.mjs","find":"|| 0.1","replace":"?? 0.1"}),
+            ),
+            tool_call("after", "run_command", right),
+            completion(json!({"role":"assistant","content":"Completed the baseline and rerun."})),
+        ]);
+        agent.settings.max_steps = 20;
+        std::fs::create_dir(root.path().join("trial")).unwrap();
+        std::fs::write(
+            root.path().join("trial/checkout.mjs"),
+            "document.querySelector('#total').textContent=100*(1-(0 || 0.1));",
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<crate::tools::ApprovalRequest>();
+        agent.tools = ToolBox::new(root.path().canonicalize().unwrap(), ApprovalMode::Tui(tx));
+        let approvals = std::thread::spawn(move || {
+            for _ in 0..4 {
+                rx.recv_timeout(std::time::Duration::from_secs(10))
+                    .unwrap()
+                    .respond_to
+                    .send(true)
+                    .unwrap();
+            }
+        });
+        agent.turn("Create the regression test. Before the first test run, register the exact Node command with set_task_checks. Fix only the copied checkout if the assertion fails, and rerun the identical command. Report the printed amount.").unwrap();
+        approvals.join().unwrap();
+        server.join().unwrap();
+        let get = |id: &str| {
+            serde_json::from_str::<Value>(
+                agent
+                    .session
+                    .messages
+                    .iter()
+                    .find(|m| m["tool_call_id"] == id)
+                    .unwrap()["content"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(get("wrong")["category"], "test_script_path_mismatch");
+        assert_eq!(
+            get("wrong")["saved_candidates"][0]["save_evidence"],
+            get("save")["evidence_id"]
+        );
+        assert_eq!(get("premature")["execution_status"], "not_executed");
+        let report = agent.mission_report();
+        assert_eq!(
+            report["task_progress"]["registration"],
+            get("register")["evidence_id"]
+        );
+        let runs = report["command_attempts_by_criterion"][0]
+            .as_array()
+            .unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["stdout_excerpt"], "90\n");
+        assert_eq!(runs[0]["assertion_failed"], true);
+        assert_eq!(runs[1]["stdout_excerpt"], "100\n");
+        assert_eq!(report["declared_check_state"], "observed");
     }
 
     #[test]

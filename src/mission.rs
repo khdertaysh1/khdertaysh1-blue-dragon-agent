@@ -98,6 +98,56 @@ impl Mission {
         }
     }
 
+    /// Diagnose a direct Node entry point that disagrees with a native save
+    /// receipt. Do not rewrite the requested command or search outside this turn.
+    pub fn saved_script_mismatch(
+        &self,
+        args: &Value,
+        is_file: impl Fn(&str) -> bool,
+    ) -> Option<Value> {
+        let path = Self::node_script(args)?;
+        if is_file(path) {
+            return None;
+        }
+        let basename = std::path::Path::new(path).file_name()?;
+        let candidates: Vec<_> = self
+            .files
+            .iter()
+            .filter_map(|(saved, record)| {
+                let id = record.saved.as_ref()?;
+                (std::path::Path::new(saved).file_name() == Some(basename) && is_file(saved))
+                    .then(|| json!({"path":saved,"save_evidence":id}))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        Some(
+            json!({"ok":false,"execution_status":"not_executed","category":"test_script_path_mismatch",
+            "requested_path":path,"saved_candidates":candidates,
+            "error":"Node resolves its script from the workspace root. The requested path is missing. Use the intended saved path when declaring and running the exact test command; do not create another copy."}),
+        )
+    }
+
+    pub fn node_script(args: &Value) -> Option<&str> {
+        if args["program"] != "node" {
+            return None;
+        }
+        let argv = args["args"].as_array()?;
+        let first = argv.first()?.as_str()?;
+        let path = if first == "--" {
+            argv.get(1)?.as_str()?
+        } else {
+            first
+        };
+        (!path.starts_with('-')
+            && matches!(
+                std::path::Path::new(path).extension()?.to_str()?,
+                "js" | "mjs" | "cjs"
+            ))
+        .then_some(path)
+    }
+
     pub fn progress(&self, limit: usize) -> Value {
         let files = self
             .files
@@ -149,6 +199,31 @@ impl Mission {
             });
             self.last_command_attempt = Some(json!({"step":step,"evidence_id":id,
                 "outcome":result["command_outcome"],"exit_code":exit,"execution_confirmed":exit.is_some()}));
+            if let Some(attempt) = self.last_command_attempt.as_mut() {
+                if let Some(stdout) = result["stdout"]
+                    .as_str()
+                    .filter(|s| exit.is_some() && !s.is_empty())
+                {
+                    attempt["stdout_excerpt"] = json!(crate::reasoning::context::clip(stdout, 512));
+                }
+                if args["program"] == "node" && exit.is_some_and(|n| n != 0) {
+                    let stderr = result["stderr"].as_str().unwrap_or("");
+                    if stderr.contains("ERR_MODULE_NOT_FOUND")
+                        || stderr.contains("code: 'MODULE_NOT_FOUND'")
+                    {
+                        attempt["module_load_failed"] = json!(true);
+                    } else if stderr.lines().any(|l| {
+                        l.starts_with("ReferenceError: document is not defined")
+                            || l.starts_with(
+                                "SyntaxError: Cannot use import statement outside a module",
+                            )
+                    }) {
+                        attempt["test_setup_failed"] = json!(true);
+                    } else if stderr.contains("AssertionError [ERR_ASSERTION]") {
+                        attempt["assertion_failed"] = json!(true);
+                    }
+                }
+            }
         }
         for (i, criterion) in contract.checks.iter().enumerate() {
             if native && tool == criterion.tool && *args == criterion.arguments {
@@ -159,25 +234,7 @@ impl Mission {
                         runs.remove(1);
                     }
                     if let Some(attempt) = &self.last_command_attempt {
-                        let mut row = attempt.clone();
-                        if row["outcome"] == "nonzero_exit"
-                            && args["program"] == "node"
-                            && result["stderr"].as_str().is_some_and(|err| {
-                                err.contains("ERR_MODULE_NOT_FOUND")
-                                    || err.contains("code: 'MODULE_NOT_FOUND'")
-                            })
-                        {
-                            row["module_load_failed"] = json!(true);
-                        }
-                        if row["execution_confirmed"] == true {
-                            if let Some(stdout) =
-                                result["stdout"].as_str().filter(|s| !s.is_empty())
-                            {
-                                row["stdout_excerpt"] =
-                                    json!(crate::reasoning::context::clip(stdout, 512));
-                            }
-                        }
-                        runs.push(row);
+                        runs.push(attempt.clone());
                     }
                 }
                 // A contradictory rerun must supersede an earlier successful proof.
@@ -276,7 +333,8 @@ impl Mission {
             if let Some(run) = last.filter(|r| {
                 self.declaration == Some(contract.declared_at)
                     && r["execution_confirmed"] == true
-                    && (!verify_values || r["module_load_failed"] != true)
+                    && (!(require_failure || verify_values)
+                        || (r["module_load_failed"] != true && r["test_setup_failed"] != true))
             }) {
                 observed += 1;
                 failed |= run["outcome"] == "nonzero_exit";
@@ -322,6 +380,11 @@ impl Mission {
                         .map(|n| format!("exit {n}"))
                         .unwrap_or_else(|| r["outcome"].as_str().unwrap_or("unknown").to_owned());
                     let mut line = format!("{} ({exit})", r["evidence_id"].as_str().unwrap_or("?"));
+                    if r["module_load_failed"] == true || r["test_setup_failed"] == true {
+                        line.push_str(" (test setup failed)");
+                    } else if r["assertion_failed"] == true {
+                        line.push_str(" (assertion failed)");
+                    }
                     if r["stdout_excerpt"].is_string() {
                         line.push_str(&format!(" stdout={}", r["stdout_excerpt"]));
                     }
@@ -418,6 +481,39 @@ mod tests {
             "command_outcome":"success","exit_code":0});
         mission.observe(1, &contract, None, "run_command", &args, &cached);
         assert!(mission.last_command_attempt.is_none());
+    }
+
+    #[test]
+    fn setup_failure_is_reported_without_authorizing_a_source_fix() {
+        let args = json!({"program":"node","args":["trial/test.mjs"]});
+        let mut contract = Contract::default();
+        contract.declare(&json!({"checks":[{"label":"regression","tool":"run_command","arguments":args,"field":"/exit_code","equals":0}]}),1).unwrap();
+        let mut mission = Mission::new(0);
+        for (stderr, field) in [
+            (
+                "Error: Cannot find module; code: 'MODULE_NOT_FOUND'",
+                "module_load_failed",
+            ),
+            (
+                "ReferenceError: document is not defined",
+                "test_setup_failed",
+            ),
+        ] {
+            let failure = json!({"ok":false,"evidence_id":"E2","execution_status":"completed","command_outcome":"nonzero_exit","exit_code":1,"stderr":stderr});
+            mission.observe(2, &contract, None, "run_command", &args, &failure);
+            assert_eq!(
+                mission.report()["command_attempts_by_criterion"][0][0][field],
+                true
+            );
+            assert!(mission
+                .baseline_edit_blocker(&contract, true, false)
+                .is_some());
+            let diagnostic = json!({"program":"node","args":["other.mjs"]});
+            mission.observe(3, &contract, None, "run_command", &diagnostic, &failure);
+            assert_eq!(mission.report()["last_command_attempt"][field], true);
+            assert_eq!(mission.command_runs[0].len(), 1);
+            mission = Mission::new(0);
+        }
     }
 
     #[test]
