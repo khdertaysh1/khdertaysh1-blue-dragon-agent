@@ -212,7 +212,7 @@ impl Agent {
                         self.provider.model(),
                         &self.tools,
                         self.cancelled.clone(),
-                        &json!({"action":"spawn","paths":[path],"task":assignment}),
+                        &json!({"action":"spawn","paths":[path],"task":assignment,"assignment_kind":item.kind}),
                         tree,
                     )
                 })();
@@ -288,11 +288,13 @@ impl Agent {
                         .as_array()
                         .into_iter()
                         .flatten()
-                        .filter(|e| e["tool"] == "agent_propose_edits")
+                        .filter(|e| e["tool"] == "agent_propose_edits" && e["ok"] == true)
                         .collect();
                     ensure!(
                         proposals.len() == 1,
-                        "Expected one pinned {kind} proposal per assigned worker"
+                        "Worker {} needs exactly one successful {kind} proposal; found {}",
+                        worker["agent_id"],
+                        proposals.len()
                     );
                     let proposal = proposals[0];
                     let arg = json!({"action":"apply_edits","agent_id":worker["agent_id"],"evidence_id":proposal["evidence_id"],"expected_result_sha256":proposal["result_sha256"]});

@@ -11,14 +11,15 @@ import threading
 
 
 def run(binary, conflict=False):
-    barrier = threading.Barrier(3)
+    barrier = threading.Barrier(4)
     errors = []
-    original = {"calc.py": "def double(x): return x\n"}
+    original = {"calc.py": "def double(x): return x\n", "stock.py": "def available(n): return n < 5\n"}
     changed = {"calc.py": "def double(x): return 2*x\n",
-               "check.py": "from calc import double\nassert double(3) == 6\n"}
+               "stock.py": "def available(n): return n <= 5\n",
+               "check.py": "from calc import double\nfrom stock import available\nprint(double(3), available(5))\nassert double(3) == 6 and available(5) and not available(6)\n"}
     plan = [{"task": name, "kind": kind, "after": deps} for name, kind, deps in
             [("fix multiplication", "implementation", []), ("check multiplication", "test", []),
-             ("review inputs", "review", []), ("summarize inputs", "review", [2])]]
+             ("fix stock", "implementation", []), ("review inputs", "review", []), ("summarize inputs", "review", [3])]]
 
     class Model(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -34,7 +35,9 @@ def run(binary, conflict=False):
                 else:
                     task = messages[1]["content"]
                     path = next((p for tag, p in [("fix multiplication", "calc.py"),
-                                                  ("check multiplication", "check.py")] if tag in task), None)
+                                                  ("check multiplication", "check.py"), ("fix stock", "stock.py")] if tag in task), None)
+                    if path and any(m["role"] == "tool" for m in messages):
+                        raise AssertionError(f"Worker requested another model turn after submitting {path}")
                     if not any(m["role"] == "tool" for m in messages):
                         if "summarize inputs" in task:
                             assert "review complete" in task, task
@@ -69,15 +72,15 @@ def run(binary, conflict=False):
             (project / "check.py").write_bytes(b"# local edit\n")
         threading.Thread(target=server.serve_forever, daemon=True).start()
         command = json.dumps([sys.executable, "check.py"])
-        # One planner, four delegates, two trial checks,
+        # One planner, five delegates, two trial checks,
         # one combined workspace patch and one final workspace check.
-        approvals = 7 if conflict else 9
+        approvals = 8 if conflict else 10
         proc = subprocess.run([binary, "--root", str(project), "--base-url",
                                f"http://127.0.0.1:{server.server_port}/v1", "--model", "fixture",
                                "--no-stream", "--no-rotation", "chat"],
                               input=f"/swarm fix . | {command} | Fix multiplication\n" + "y\n"*approvals + "/exit\n",
                               capture_output=True, text=True, timeout=90,
-                              env=dict(os.environ, BLUE_DRAGON_HOME=str(root / "state"), BLUE_DRAGON_SWARM_LIVE="3"))
+                              env=dict(os.environ, BLUE_DRAGON_HOME=str(root / "state"), BLUE_DRAGON_SWARM_LIVE="4"))
         server.shutdown()
         assert not errors, errors
         output = proc.stdout + proc.stderr
@@ -233,4 +236,4 @@ if __name__ == "__main__":
     default_capacity(executable)
     run(executable)
     run(executable, conflict=True)
-    print("32 concurrent workers at default capacity, three concurrent repair workers, dependent fourth worker, isolated red/green repair, and dirty workspace conflict passed.")
+    print("32 concurrent workers at default capacity, three independent patch workers, parallel review, dependent review, isolated red/green repair, and dirty workspace conflict passed.")
