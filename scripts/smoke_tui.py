@@ -71,12 +71,13 @@ try:
         os.write(master, b"\x1b[200~AQ.fixture-example\x1b[201~")
         wait_for(b"looks")
         assert b"AQ.fixture-example" not in captured
-        os.write(master, b"fixture-model\r")
+        os.write(master, b"\r")
+        wait_for(b"gemini-3.5-flash-lite")
         wait_for(b"API")
         os.write(master, b"\r")
         wait_for(b"empty")
         os.write(master, b"\x1b[200~fixture-secret-123456\x1b[201~\r")
-        wait_for(b"https://generativ")
+        wait_for(b"Selected gemini-3.5-flash-lite")
         assert b"fixture-secret-123456" not in captured
         assert all(b"fixture-secret-123456" not in f.read_bytes()
                    for f in Path(home).rglob("*") if f.is_file())

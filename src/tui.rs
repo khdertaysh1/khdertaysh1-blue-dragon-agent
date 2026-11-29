@@ -63,7 +63,17 @@ struct PersonalModel {
     hint: &'static str,
 }
 
+const GEMINI_DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
+
 impl PersonalModel {
+    fn model_id(&self) -> &str {
+        if self.provider == "gemini" && self.model.is_empty() {
+            GEMINI_DEFAULT_MODEL
+        } else {
+            &self.model
+        }
+    }
+
     fn input(&mut self) -> &mut String {
         self.key.as_mut().unwrap_or(&mut self.model)
     }
@@ -703,7 +713,7 @@ pub fn run(
                     }
                     KeyCode::Enter
                         if form.key.is_none()
-                            && !form.model.is_empty()
+                            && !form.model_id().is_empty()
                             && !form.model.chars().any(char::is_whitespace)
                             && form.model.len() <= 200 =>
                     {
@@ -717,7 +727,7 @@ pub fn run(
                         let form = app.personal.take().unwrap();
                         work_tx
                             .send(Work::PersonalModel(
-                                format!("{} {}", form.provider, form.model),
+                                format!("{} {}", form.provider, form.model_id()),
                                 form.key.unwrap(),
                             ))
                             .map_err(|_| anyhow::anyhow!("Model selection worker stopped"))?;
@@ -1313,6 +1323,9 @@ fn draw(frame: &mut Frame<'_>, app: &mut Screen) {
         let popup = center(frame.area(), 94, 35);
         frame.render_widget(Clear, popup);
         let text = match &form.key {
+            None if form.provider == "gemini" && form.model.is_empty() => format!(
+                "Gemini model: {GEMINI_DEFAULT_MODEL}\nEnter to use this model, or type another model ID.\nNext: hidden API key · Esc to cancel"
+            ),
             None => format!(
                 "{} model ID\n{}\nEnter to continue · Esc to cancel",
                 form.provider, form.model
@@ -1320,7 +1333,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut Screen) {
             Some(key) => format!(
                 "API key for {} / {} (session only)\n{}\nEnter to connect · Esc to cancel",
                 form.provider,
-                form.model,
+                form.model_id(),
                 "*".repeat(key.len().min(24))
             ),
         };
