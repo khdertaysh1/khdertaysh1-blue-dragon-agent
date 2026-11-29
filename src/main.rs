@@ -13,6 +13,7 @@ mod edit_proposals;
 mod exact_file;
 mod file_receipts;
 mod file_review;
+mod gallery_review;
 mod gui;
 mod intelligence;
 mod jobs;

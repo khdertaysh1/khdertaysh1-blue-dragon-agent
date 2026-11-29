@@ -137,10 +137,40 @@ function blueDragonPage(action, args, transportEnvelope = false) {
       })), scripts: [...document.scripts].map(e => e.src).filter(Boolean).slice(0, 100)};
   }
   if (action === 'console') return {url: location.href, untrusted_web_content: true, entries: window.__bbStudioConsole.slice(-100), note: 'Extension console capture begins after first interaction; early page logs may be absent.'};
+  // Optional observations for an explicitly requested thumbnail/dialog review.
+  // All values describe this document at the time of an already approved call.
+  const review = args.gallery_review;
+  const filename = img => {
+    const src = img?.currentSrc || img?.getAttribute('src');
+    if (!src) return null;
+    try { return new URL(src, document.baseURI).pathname.split('/').pop() || null; }
+    catch { return null; }
+  };
+  const item = el => {
+    const img = el.querySelector('img');
+    if (!img || el.closest('dialog')) return null;
+    const selector = selectorFor(el);
+    const label = (el.innerText || el.getAttribute('aria-label') || img.alt || '').trim();
+    const thumbnail = filename(img);
+    if (!label || label.length > 160 || !thumbnail || thumbnail.length > 256 || selector.length > 500) return null;
+    if (document.querySelectorAll(selector).length !== 1) return null;
+    return {selector, label, thumbnail};
+  };
+  const documentKey = () => [location.href, window.performance.timeOrigin];
+  const reviewState = () => {
+    const buttons = [...document.querySelectorAll('button, [role="button"]')].filter(el => el.getClientRects().length && el.querySelector('img') && !el.closest('dialog'));
+    const dialogs = [...document.querySelectorAll('dialog[open]')];
+    const images = dialogs.length === 1 ? dialogs[0].querySelectorAll('img') : [];
+    return {document:documentKey(), items:buttons.slice(0,32).map(item).filter(Boolean), omitted:Math.max(0,buttons.length-32),
+      openDialogs:dialogs.length, dialog:dialogs.length === 1 ? selectorFor(dialogs[0]) : null,
+      preview:images.length === 1 ? filename(images[0]) : null};
+  };
   if (action === 'evaluate') {
     if (typeof args.expression !== 'string' || args.expression.length > 16000) throw new Error('Invalid expression');
     // Runs in MAIN/page world, never the privileged extension world.
-    return (0, eval)(args.expression);
+    const value = (0, eval)(args.expression);
+    if (!review) return value;
+    return Promise.resolve(value).then(result => ({evaluation:result, gallery_state:reviewState()}));
   }
   // These receipts are emitted only before invoking the requested DOM action.
   // Exceptions during a setter, event dispatch, click or observation stay uncertain.
@@ -181,6 +211,15 @@ function blueDragonPage(action, args, transportEnvelope = false) {
     return {changed, value: clip(el.value, 16000), matched: el.value === args.value, note: 'Observed DOM state only; change handlers may submit forms or make network requests. No retry performed.'};
   }
   if (action === 'click') {
+    let galleryTarget;
+    if (review) {
+      const target = item(el);
+      const dialog = el.closest('dialog[open]');
+      if (target && JSON.stringify(review.document) === JSON.stringify(documentKey()) &&
+          review.visited?.some(v => v.selector === target.selector && v.label === target.label && v.thumbnail === target.thumbnail))
+        return rejected('thumbnail_already_clicked');
+      galleryTarget = {document:documentKey(), item:target, dialog:dialog ? selectorFor(dialog) : null};
+    }
     el.scrollIntoView({block: 'center'});
     // Sample only bounded public UI state. Never read form values.
     const sample = () => ({
@@ -194,7 +233,7 @@ function blueDragonPage(action, args, transportEnvelope = false) {
     el.click();
     const differences = state => Object.keys(before).filter(key => before[key] !== state[key]);
     const immediate = differences(sample());
-    const receipt = {clicked:true, changed_fields:immediate, observation:'immediate_dom_sample',
+    const receipt = {clicked:true, ...(galleryTarget ? {gallery_target:galleryTarget} : {}), changed_fields:immediate, observation:'immediate_dom_sample',
       effect:immediate.length ? 'change_observed' : 'unverified', automatic_retry:false};
     if (args.observe_after_click !== true) return receipt;
     return new Promise(resolve => setTimeout(resolve, 300)).then(() => {

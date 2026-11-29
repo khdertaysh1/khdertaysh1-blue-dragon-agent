@@ -1529,6 +1529,8 @@ impl Agent {
             .is_none()
             .then(|| crate::reasoning::checkpoint::prior_dialogue(&self.session, task_start))
             .flatten();
+        let mut gallery = crate::gallery_review::Review::requested(prompt);
+        let mut gallery_review_used = false;
         let observed_report = crate::observed_report::Request::parse(prompt);
         let operational_prompt = crate::reasoning::turn_evidence::operational_prompt(prompt);
         let evidence_requirement =
@@ -1836,7 +1838,8 @@ impl Agent {
             }
             let mut emitted = false;
             let mut stream_received = false;
-            let buffer_for_review = observed_report.is_some()
+            let buffer_for_review = gallery.is_some()
+                || observed_report.is_some()
                 || local_repair
                 || crate::report_quotes::requested(prompt)
                 || operational_prompt
@@ -1981,6 +1984,11 @@ impl Agent {
                         memory["current_task_progress"] = mission.progress(8);
                     }
                 }
+                if let Some(rows) = gallery.as_ref().and_then(|g| g.report()) {
+                    memory["current_gallery_rows"] = json!(rows);
+                    memory["next_gallery_observation"] =
+                        json!(gallery.as_ref().and_then(|g| g.next()));
+                }
                 if let Some(snapshot) = actions.iter().rev().find(|a| {
                     a["browser_action"] == "snapshot"
                         && a["ok"] == true
@@ -2067,6 +2075,9 @@ impl Agent {
                     &self.session.messages
                 };
                 let mut briefing = crate::reasoning::briefing(prompt).to_owned();
+                if gallery.is_some() {
+                    briefing.push_str(" For the requested gallery comparison, read both thumbnail buttons first with a DOM evaluation. Use current_gallery_rows to finish the first pending named row in request order. After each thumbnail click inspect the dialog, dismiss it, then inspect closure. Never replay a recorded thumbnail click. When all rows have closure evidence, report them.");
+                }
                 if !actions.is_empty() && !explain_first && !structured {
                     briefing.push_str(" Use the current task plan and native receipts to account for each requested output, including newly discovered items. A save is not a disk read. A read range or zero matches on a page does not prove whole-file absence. When the requested datum is missing, report its absence or unknown coverage; never substitute a nearby value. Preserve independent outcomes and state the exact remaining blocker. Do not replay observed actions just to write a report.");
                 }
@@ -2748,6 +2759,24 @@ impl Agent {
                     }
                     return Err(crate::provider_contract::incomplete("empty_response", ""));
                 }
+                if let Some(g) = &gallery {
+                    if !g.complete()
+                        && !g.interrupted()
+                        && !explain_first
+                        && !structured
+                        && resumed.is_none()
+                        && g.report().is_some()
+                        && !gallery_review_used
+                        && !report_recovery
+                        && !user_denied_action
+                        && step + 2 < step_limit
+                    {
+                        gallery_review_used = true;
+                        self.session.messages.push(json!({"role":"user","content":"Use the current gallery rows to finish outstanding visitor steps if possible. Do not replay any thumbnail click. If blocked, report the observed blocker."}));
+                        self.persist()?;
+                        continue 'steps;
+                    }
+                }
                 let pending_plan = self
                     .session
                     .plan
@@ -3015,7 +3044,14 @@ impl Agent {
                         .iter()
                         .any(|o| o.message_index > turn_start && o.tool == "browser")
                         .then(crate::observed_report::Request::default);
-                    if let Some(request) = observed_report.as_ref().or(browser_report.as_ref()) {
+                    if let Some(rows) = gallery.as_ref().and_then(|g| g.report()) {
+                        answer = rows;
+                        if gallery.as_ref().is_some_and(|g| !g.complete()) {
+                            self.completion_state = "needs_verification".into();
+                        }
+                    } else if let Some(request) =
+                        observed_report.as_ref().or(browser_report.as_ref())
+                    {
                         if let Some(receipt) = request.render(&self.session, turn_start) {
                             // Preserve interpretation/diagnosis on mixed requests, keeping its
                             // provenance distinct from the facts generated by the runtime.
@@ -3524,7 +3560,14 @@ impl Agent {
                                 }
                                 result
                             } else if name == "browser" {
-                                self.browser.invoke(&self.tools, &args)
+                                let reviewed;
+                                let args = if let Some(g) = &gallery {
+                                    reviewed = g.arguments(&args);
+                                    &reviewed
+                                } else {
+                                    &args
+                                };
+                                self.browser.invoke(&self.tools, args)
                             } else if name == "mcp_resource_context" {
                                 self.mcp.resource_context(&args, &self.tools)
                             } else if self.mcp.has(name) {
@@ -3761,6 +3804,11 @@ impl Agent {
                     && result["repetition_blocked"] != true
                 {
                     let evidence_id = self.remember_observation(name, &result);
+                    if name == "browser" {
+                        if let Some(g) = &mut gallery {
+                            g.observe(prompt, &guard_args["action"], &result, &evidence_id);
+                        }
+                    }
                     self.loop_guard
                         .link_evidence(name, &guard_args, &evidence_id, &result);
                     if let Some(observation) = self.session.observations.last_mut() {

@@ -1013,7 +1013,20 @@ impl Browser {
                 self.rejected_selectors.push_back(selector.to_owned());
             }
         }
+        let gallery_state = if action == "evaluate"
+            && args["gallery_review"].is_object()
+            && value.get("evaluation").is_some()
+        {
+            let state = value["gallery_state"].take();
+            value = value["evaluation"].take();
+            Some(state)
+        } else {
+            None
+        };
         let mut result = action_result(action, value);
+        if let Some(state) = gallery_state {
+            result["gallery_state"] = state;
+        }
         if result["error"] == "invalid_selector" {
             result["retry_hint"] = json!("Use a standard CSS selector returned by a snapshot. If the task requires that selector and it is absent, stop.");
         }
@@ -1093,6 +1106,7 @@ fn action_result(action: &str, value: Value) -> Value {
             | "multiple_matches"
             | "hidden_or_disabled"
             | "read_only"
+            | "thumbnail_already_clicked"
             | "unsupported_control"
             | "invalid_value"),
         ) = value["precondition_failed"].as_str()

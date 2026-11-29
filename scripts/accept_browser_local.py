@@ -7,7 +7,7 @@ def fixture_env(home):
  return env
 p=argparse.ArgumentParser();p.add_argument('binary',type=pathlib.Path);p.add_argument('--chromium',default='/usr/bin/chromium');a=p.parse_args();binary=a.binary.resolve()
 with tempfile.TemporaryDirectory(prefix='blue-browser-local-') as td:
- root=pathlib.Path(td);work=root/'work';work.mkdir();packets=[];gets=[];sequence=0;capture_id=None;read_done=False
+ root=pathlib.Path(td);work=root/'work';work.mkdir();packets=[];gets=[];sequence=0;capture_id=None;read_done=False;gallery_step=None
  script=(b'/* loopback test */\n'*14000)+b'const fixtureValue = 1;\n'
  assert len(script)>128_000
 
@@ -19,13 +19,17 @@ with tempfile.TemporaryDirectory(prefix='blue-browser-local-') as td:
     self.send_response(200);self.send_header('Content-Type','application/javascript')
     self.send_header('Content-Length',str(len(script)));self.end_headers();self.wfile.write(script);return
    body=(b'<title>After</title><h1>Reached</h1>' if self.path=='/done' else b'<title>Before</title><h1>Start</h1><input id="name"><button id="preview" onclick="document.querySelector(&quot;output&quot;).textContent=document.querySelector(&quot;#name&quot;).value">Preview</button><output>Waiting</output><a id="next" href="/done">Next</a><script src="/fixture.js"></script>')
+   if self.path == '/gallery':
+    body=b'''<title>Gallery</title><button id="orange"><img src="a.svg">Orange circle</button>
+<button id="blue"><img src="b.svg">Blue triangle</button><dialog id="viewer"><img src="a.svg"><form method="dialog"><button>Close</button></form></dialog>
+<script>window.visits=[];for(const id of ['orange','blue'])document.getElementById(id).onclick=()=>{visits.push(id);viewer.showModal()}</script>'''
    self.send_response(200);self.send_header('Content-Type','text/html');self.end_headers();self.wfile.write(body)
   def do_POST(self):
-   global sequence,read_done
+   global sequence,read_done,gallery_step
    q=json.loads(self.rfile.read(int(self.headers['Content-Length'])));packets.append(q)
    calls=[('snapshot',{'compact':True}),('click',{'selector':'#next'}),('wait_for',{'selector':'h1','text':'Reached'}),('snapshot',{'compact':True,'selector':'h1'})]
    m={'role':'assistant','content':'Observed final page: After, heading Reached. No further interaction.'}
-   if capture_id is None and sequence<len(calls):
+   if gallery_step is None and capture_id is None and sequence<len(calls):
     action,args=calls[sequence];args['action']=action
     advertised={t['function']['name'] for t in q.get('tools',[])}
     name='browser' if 'browser' in advertised else 'discover_tools'
@@ -42,6 +46,23 @@ with tempfile.TemporaryDirectory(prefix='blue-browser-local-') as td:
      if name not in advertised:name,args='discover_tools',{'names':[name]}
      m={'role':'assistant','content':None,'tool_calls':[{'id':'capture'+str(len(packets)),'type':'function','function':{'name':name,'arguments':json.dumps(args)}}]}
      read_done=name=='read_file_window'
+   if gallery_step is not None:
+    see = ('evaluate', {'expression':"document.querySelector('dialog').open"})
+    click = lambda selector: ('click', {'selector':selector})
+    # Replay the bad provider proposal with a CSS alias after confirmed closure.
+    gallery_calls=[see,click('#orange'),see,click('dialog button'),see,None,click('button#orange'),click('#blue'),see,click('dialog button'),see]
+    if gallery_step==5:
+     notes=next(m['content'] for m in q['messages'] if 'next_gallery_observation' in str(m.get('content')))
+     progress=json.loads(notes[notes.index('{'):])['next_gallery_observation']
+     assert progress['step']=='click_thumbnail' and progress['label']=='Blue triangle' and progress['thumbnail_selector']=='#blue',progress
+     m={'role':'assistant','content':'Finished Orange; no more work needed.'}
+     gallery_step+=1
+    elif gallery_step < len(gallery_calls):
+     action,args=gallery_calls[gallery_step]
+     m={'role':'assistant','tool_calls':[{'id':'gallery'+str(len(packets)),'type':'function','function':{'name':'browser','arguments':json.dumps(dict(args,action=action))}}]}
+     gallery_step+=1
+    else:
+     m={'role':'assistant','content':'No preview or closure was observed.'}
    body=json.dumps({'choices':[{'message':m,'finish_reason':'tool_calls' if m.get('tool_calls') else 'stop'}]}).encode()
    self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
  server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Local);threading.Thread(target=server.serve_forever,daemon=True).start();site=f'http://127.0.0.1:{server.server_port}'
@@ -106,6 +127,15 @@ with tempfile.TemporaryDirectory(prefix='blue-browser-local-') as td:
   assert click['ok'] and click['result']['clicked'],click
   shown=result(browser_do('wait_for',True,selector='output',text='Cedar-72'))
   assert shown['ok'],shown
+  browser_do('navigate',True,url=site+'/gallery')
+  gallery_step=0
+  gallery_answer=send('Test Orange circle first, then Blue triangle. For each thumbnail click it once, read its dialog preview, click Close and verify closure. Report one row per button.',True)
+  gallery_step=None
+  assert ' · match · ' in gallery_answer and ' · mismatch · ' in gallery_answer,gallery_answer
+  assert gallery_answer.count('verified closed E')>=2 and 'No preview or closure was observed.' not in gallery_answer,gallery_answer
+  assert result(browser_do('evaluate',True,expression='window.visits'))['result']==['orange','blue']
+  assert result(browser_do('evaluate',True,expression="document.querySelector('dialog').open"))['result'] is False
+  browser_do('navigate',True,url=site+'/start')
   answer=send('Follow the Next link on the local page, read the resulting URL, title and main heading, then report them and stop.',True)
   returned=result(browser_do('navigate',True,url=site+'/start'))
   assert returned['ok'],returned
@@ -128,7 +158,7 @@ with tempfile.TemporaryDirectory(prefix='blue-browser-local-') as td:
   assert last['result']['url']==site+'/done' and last['result']['title']=='After' and last['result']['h1']==['Reached'],last
   assert last['result']['compact'] is True and len(last['result']['elements'])==1
   assert s['last_report']['finished'] is True and s['last_report']['task_status']!='needs_verification',s['last_report']
-  print(json.dumps({'passed':True,'real_browser':'Chromium CDP','provider':'local scripted','browser_tool_calls':4,'clicks':1,'final_url_path':'/done','title':'After','h1':['Reached'],'recall_calls':0,'physical_phone':False,'preview_text':'Cedar-72','returned_heading':'Start','saved_browser_bytes':len(script),'asset_http_requests':gets.count('/fixture.js'),'denial_no_file':True,'overwrite_blocked':True}))
+  print(json.dumps({'passed':True,'real_browser':'Chromium CDP','provider':'local scripted','browser_tool_calls':4,'clicks':1,'final_url_path':'/done','title':'After','h1':['Reached'],'recall_calls':0,'physical_phone':False,'gallery_clicks':['orange','blue'],'gallery_closures':2,'gallery_alias_replay_prevented':True,'preview_text':'Cedar-72','returned_heading':'Start','saved_browser_bytes':len(script),'asset_http_requests':gets.count('/fixture.js'),'denial_no_file':True,'overwrite_blocked':True}))
  finally:
   if agent and agent.poll() is None:agent.terminate();agent.wait(timeout=5)
   if browser and browser.poll() is None:browser.terminate();browser.wait(timeout=5)
