@@ -34,15 +34,17 @@ impl Selection {
         let provider = match (provider, model) {
             ("free", Some(FREE_MODEL)) => "jarvis",
             ("free" | "blue-free", _) => "kilo",
+            ("google", _) => "gemini",
+            ("claude", _) => "anthropic",
             (p, _) => p,
         };
         let default = match provider {
             "kilo" => KILO_MODEL,
             "jarvis" => FREE_MODEL,
-            "ollama" | "openai" | "openrouter" | "anthropic" => "",
+            "ollama" | "openai" | "openrouter" | "anthropic" | "gemini" => "",
             _ => {
                 anyhow::bail!(
-                    "Unknown provider. Use kilo, jarvis, ollama, openrouter, openai or anthropic"
+                    "Unknown provider. Use kilo, jarvis, ollama, openrouter, openai, gemini or anthropic"
                 )
             }
         };
@@ -60,7 +62,7 @@ impl Selection {
             provider: provider.into(),
             model: model.into(),
             key_slot: match provider {
-                "openai" | "openrouter" | "anthropic" => Some(1),
+                "openai" | "openrouter" | "anthropic" | "gemini" => Some(1),
                 _ => None,
             },
         })
@@ -73,7 +75,7 @@ impl Selection {
             (1..=16).contains(&slot)
                 && matches!(
                     self.provider.as_str(),
-                    "openai" | "openrouter" | "anthropic"
+                    "openai" | "openrouter" | "anthropic" | "gemini"
                 ),
             "Invalid provider key slot"
         );
@@ -88,7 +90,7 @@ impl Selection {
         Ok(Some(key))
     }
     pub fn next_key_slot(base: &str, model: &str, active: &str) -> Option<Self> {
-        let mut s = ["openai", "anthropic", "openrouter"]
+        let mut s = ["openai", "anthropic", "openrouter", "gemini"]
             .iter()
             .filter_map(|name| Self::new(name, Some(model)).ok())
             .find(|s| s.base() == base)?;
@@ -111,6 +113,7 @@ impl Selection {
             "jarvis" => FREE_BASE,
             "openrouter" => "https://openrouter.ai/api/v1",
             "openai" => "https://api.openai.com/v1",
+            "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
             "anthropic" => "https://api.anthropic.com/v1",
             "ollama" => "http://127.0.0.1:11434/v1",
             _ => unreachable!("validated provider"),
@@ -178,7 +181,7 @@ pub fn save(home: &Path, selection: &Selection) -> Result<()> {
 }
 
 pub fn menu() -> &'static str {
-    "Direct keyless providers: /model kilo or /model jarvis. Use /models to see free tool-capable Kilo models. Local: /model ollama INSTALLED_ID. Personal keys: /model openai|anthropic|openrouter MODEL [SLOT]. On quota limits choose the destination before conversation context is sent."
+    "Direct keyless providers: /model kilo or /model jarvis. Use /models to see free tool-capable Kilo models. Local: /model ollama INSTALLED_ID. Personal keys: /model gemini|openai|anthropic|openrouter MODEL [SLOT]. On quota limits choose the destination before conversation context is sent."
 }
 
 fn zero(value: Option<&Value>) -> bool {
@@ -654,6 +657,20 @@ mod tests {
         assert_eq!(choices[2].id, KILO_MODEL);
     }
 
+    #[test]
+    fn personal_provider_aliases_select_their_own_endpoints() {
+        let gemini = Selection::new("google", Some("fixture")).unwrap();
+        assert_eq!(gemini.provider, "gemini");
+        assert_eq!(gemini.key_slot, Some(1));
+        assert_eq!(
+            gemini.base(),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(
+            Selection::new("claude", Some("fixture")).unwrap().provider,
+            "anthropic"
+        );
+    }
     #[test]
     fn explicit_keyed_providers_are_rejected() {
         for name in ["openai", "openrouter", "anthropic", "groq", "gemini"] {

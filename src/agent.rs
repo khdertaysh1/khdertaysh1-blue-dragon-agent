@@ -304,6 +304,14 @@ impl Agent {
         )
     }
     pub fn select_model(&mut self, input: &str) -> Result<String> {
+        self.select_model_with_key(input, None)
+    }
+
+    pub(crate) fn select_model_with_key(
+        &mut self,
+        input: &str,
+        session_key: Option<String>,
+    ) -> Result<String> {
         let words: Vec<_> = input.split_whitespace().collect();
         if words.is_empty() || words.len() > 3 {
             anyhow::bail!("Use /model PROVIDER [MODEL_ID [KEY_SLOT]]");
@@ -316,7 +324,19 @@ impl Agent {
             );
             selection.key_slot = Some(slot.parse()?);
         }
-        let key = selection.credential()?;
+        let temporary = session_key.is_some();
+        let key = match session_key {
+            Some(key) => {
+                anyhow::ensure!(
+                    selection.key_slot.is_some()
+                        && !key.trim().is_empty()
+                        && !key.chars().any(char::is_control),
+                    "Invalid provider credential"
+                );
+                Some(key)
+            }
+            None => selection.credential()?,
+        };
         let provider = Provider::new(selection.base(), selection.model.clone(), key.clone())?
             .coordinated(
                 self.settings
@@ -336,7 +356,9 @@ impl Agent {
         if selection.provider == "kilo" {
             crate::models::validate_kilo_selection(home, &selection.model)?;
         }
-        crate::models::save(home, &selection)?;
+        if !temporary {
+            crate::models::save(home, &selection)?;
+        }
         self.provider = provider;
         self.context_ceiling = None;
         self.settings.base_url = selection.base().into();
@@ -358,6 +380,10 @@ impl Agent {
     }
     pub fn git_diff(&self) -> Result<String> {
         self.tools.git_diff()
+    }
+
+    pub(crate) fn enable_interactive_workspace_edits(&mut self) {
+        self.tools.interactive_workspace_edits = true;
     }
 
     pub fn set_jobs(&mut self, jobs: std::sync::Arc<crate::jobs::Jobs>) {

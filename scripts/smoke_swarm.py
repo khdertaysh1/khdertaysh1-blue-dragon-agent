@@ -36,18 +36,28 @@ def run(binary, conflict=False):
                     task = messages[1]["content"]
                     path = next((p for tag, p in [("fix multiplication", "calc.py"),
                                                   ("check multiplication", "check.py"), ("fix stock", "stock.py")] if tag in task), None)
-                    if path and any(m["role"] == "tool" for m in messages):
+                    tool_rows = [m for m in messages if m["role"] == "tool"]
+                    if path == "stock.py":
+                        assert any("Fix multiplication" in m.get("content", "") for m in messages), messages
+                    if path and any(m.get("tool_call_id") == "change" for m in tool_rows):
                         raise AssertionError(f"Worker requested another model turn after submitting {path}")
                     if not any(m["role"] == "tool" for m in messages):
                         if "summarize inputs" in task:
                             assert "review complete" in task, task
                         else:
                             barrier.wait(12)
-                        if path:
-                            args = {"files": [{"path": path, "content": changed[path],
-                                               "expected_sha256": (hashlib.sha256(original[path].encode()).hexdigest() if path in original else "absent")}]}
-                            answer["tool_calls"] = [{"type": "function", "id": "change", "function": {
-                                "name": "agent_propose_edits", "arguments": json.dumps(args)}}]
+                    if path == "stock.py" and len(tool_rows) < 3:
+                        name, args = (("read_file_window", {"path":"stock.py", "byte_offset":0, "byte_count":256}) if not tool_rows
+                                      else ("list_files", {"path":"."}))
+                        answer["tool_calls"] = [{"type":"function","id":f"inspect{len(tool_rows)}",
+                                                 "function":{"name":name,"arguments":json.dumps(args)}}]
+                    elif path:
+                        if path == "stock.py":
+                            assert "existing file observations" in messages[-1]["content"]
+                        args = {"files": [{"path": path, "content": changed[path],
+                                           "expected_sha256": (hashlib.sha256(original[path].encode()).hexdigest() if path in original else "absent")}]}
+                        answer["tool_calls"] = [{"type": "function", "id": "change", "function": {
+                            "name": "agent_propose_edits", "arguments": json.dumps(args)}}]
                 data = json.dumps({"choices": [{"message": answer}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(data)))

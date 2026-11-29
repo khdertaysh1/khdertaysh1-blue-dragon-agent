@@ -121,7 +121,7 @@ impl Agent {
             limit >= if fix { 2 } else { 1 },
             "Insufficient remaining team budget"
         );
-        let planner="You coordinate local coding workers. Return only a JSON array of {task,kind,after}. Choose the smallest useful team. kind is review, test or implementation. after is a list of zero-based earlier assignment indices, only when their results are needed. Split genuinely independent work. Workers can read the granted local path and propose modifications and new files inside assigned directories. In repair mode each worker sees its own checkout of the same commit. Each test or implementation worker must call agent_propose_edits exactly once with its finished patch; review workers report findings. For repair assign test proposals and implementation proposals to separate owners of disjoint files. No worker executes commands.";
+        let planner="You coordinate local coding workers. Return only a JSON array of {task,kind,after}. Choose the smallest useful team. kind is review, test or implementation. after is a list of zero-based earlier assignment indices, only when their results are needed. Split genuinely independent work. Include the assigned files and their concrete acceptance conditions in each task. Workers can read the granted local path and propose modifications and new files inside assigned directories. In repair mode each worker sees its own checkout of the same commit. Each test or implementation worker must call agent_propose_edits exactly once with its finished patch; review workers report findings. For repair assign test proposals and implementation proposals to separate owners of disjoint files. No worker executes commands.";
         if !self.tools.approve("Plan local coding swarm",&format!("Send task to current provider: {task}\nPath: {path}\nPlan up to {limit} assignments, at most {live} live. Remaining swarm provider calls including this one: {requests}. Workers require separate approval. Repair uses disposable worktrees at HEAD, checks the supplied command there and shows one combined diff before writing the workspace.",requests=available+1))? {
             return Ok(json!({"state":"denied","agents_started":0}));
         }
@@ -212,7 +212,7 @@ impl Agent {
                         self.provider.model(),
                         &self.tools,
                         self.cancelled.clone(),
-                        &json!({"action":"spawn","paths":[path],"task":assignment,"assignment_kind":item.kind}),
+                        &json!({"action":"spawn","paths":[path],"task":assignment,"assignment_kind":item.kind,"repair_objective":if fix {Some(task)} else {None}}),
                         tree,
                     )
                 })();
