@@ -60,6 +60,7 @@ struct PersonalModel {
     provider: String,
     model: String,
     key: Option<String>,
+    hint: &'static str,
 }
 
 impl PersonalModel {
@@ -68,10 +69,25 @@ impl PersonalModel {
     }
 
     fn append(&mut self, text: &str) {
-        let input = self.input();
-        if input.len() + text.len() <= 4096 && !text.chars().any(char::is_control) {
-            input.push_str(text);
+        if self.key.is_none()
+            && ["AQ.", "AIza", "sk-", "sk_"]
+                .iter()
+                .any(|prefix| format!("{}{}", self.model, text).starts_with(prefix))
+        {
+            self.model.clear();
+            self.hint = "That looks like an API key. Enter the model ID first.";
+            return;
         }
+        let input = self.input();
+        if input.len() + text.len() > 4096
+            || text.chars().any(char::is_whitespace)
+            || text.chars().any(char::is_control)
+        {
+            self.hint = "Paste one value without spaces or line breaks.";
+            return;
+        }
+        input.push_str(text);
+        self.hint = "";
     }
 }
 
@@ -520,9 +536,11 @@ pub fn run(
             let result = match work {
                 Work::Prompt(prompt) => agent.terminal_task(&prompt, false),
                 Work::QueuedPrompt(prompt) => agent.terminal_task(&prompt, true),
-                Work::PersonalModel(model, key) => {
-                    agent.select_model_with_key(&model, Some(key)).map(|_| ())
-                }
+                Work::PersonalModel(model, key) => agent
+                    .select_model_with_key(&model, Some(key))
+                    .map(|notice| {
+                        let _ = message_tx.send(AgentEvent::Notice(notice));
+                    }),
                 Work::Slash(line) => run_slash(&mut agent, &message_tx, &line),
             };
             let status = result.map_err(|error| format!("{error:#}"));
@@ -689,7 +707,11 @@ pub fn run(
                             && !form.model.chars().any(char::is_whitespace)
                             && form.model.len() <= 200 =>
                     {
+                        form.hint = "";
                         form.key = Some(String::new());
+                    }
+                    KeyCode::Enter if form.key.is_none() => {
+                        form.hint = "Enter a model ID (1 to 200 characters).";
                     }
                     KeyCode::Enter if form.key.as_ref().is_some_and(|k| !k.trim().is_empty()) => {
                         let form = app.personal.take().unwrap();
@@ -701,6 +723,9 @@ pub fn run(
                             .map_err(|_| anyhow::anyhow!("Model selection worker stopped"))?;
                         app.busy = true;
                         app.status = "Selecting model".into();
+                    }
+                    KeyCode::Enter => {
+                        form.hint = "The key field is empty. Paste your API key here."
                     }
                     _ => {}
                 },
@@ -785,6 +810,7 @@ pub fn run(
                                 provider: id,
                                 model: String::new(),
                                 key: None,
+                                hint: "",
                             });
                             continue;
                         }
@@ -1299,9 +1325,13 @@ fn draw(frame: &mut Frame<'_>, app: &mut Screen) {
             ),
         };
         frame.render_widget(
-            Paragraph::new(text)
-                .wrap(Wrap { trim: false })
-                .block(panel(" Personal model ")),
+            Paragraph::new(if form.hint.is_empty() {
+                text
+            } else {
+                format!("{}\n{}", form.hint, text)
+            })
+            .wrap(Wrap { trim: false })
+            .block(panel(" Personal model ")),
             popup,
         );
     }

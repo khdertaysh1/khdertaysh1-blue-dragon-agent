@@ -68,8 +68,13 @@ try:
         wait_for(b"MODELS")
         os.write(master, b"gemini\r")
         wait_for(b"Personal model")
+        os.write(master, b"\x1b[200~AQ.fixture-example\x1b[201~")
+        wait_for(b"looks")
+        assert b"AQ.fixture-example" not in captured
         os.write(master, b"fixture-model\r")
         wait_for(b"API")
+        os.write(master, b"\r")
+        wait_for(b"empty")
         os.write(master, b"\x1b[200~fixture-secret-123456\x1b[201~\r")
         wait_for(b"https://generativ")
         assert b"fixture-secret-123456" not in captured
