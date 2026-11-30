@@ -83,6 +83,49 @@ struct Facts {
     pending_click: Option<usize>,
     evaluations: Vec<String>,
     limited: bool,
+    capture_filter: Option<CaptureFilter>,
+}
+
+#[derive(Clone, Default)]
+struct CaptureFilter {
+    filenames: Vec<String>,
+    failed_scripts: bool,
+}
+
+impl CaptureFilter {
+    fn from_prompt(prompt: &str) -> Self {
+        let lower = prompt.to_ascii_lowercase();
+        let filenames = prompt
+            .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_' | '~'))
+            .map(|w| w.trim_end_matches('.'))
+            .filter(|w| {
+                w.to_ascii_lowercase().ends_with(".js") || w.to_ascii_lowercase().ends_with(".mjs")
+            })
+            .map(str::to_owned)
+            .collect();
+        Self {
+            filenames,
+            failed_scripts: (lower.contains("failed javascript request")
+                || lower.contains("failed script request"))
+                && !lower.contains("including")
+                && !lower.contains("successful"),
+        }
+    }
+
+    fn accepts(&self, url: &reqwest::Url, row: &Value, script: bool) -> bool {
+        let filename = url
+            .path_segments()
+            .and_then(|mut segments| segments.next_back());
+        (self.filenames.is_empty()
+            || self
+                .filenames
+                .iter()
+                .any(|name| Some(name.as_str()) == filename))
+            && (!self.failed_scripts
+                || (script
+                    && (row["outcome"] == "failure_observed"
+                        || row["status"].as_u64().is_some_and(|s| s >= 400))))
+    }
 }
 
 #[derive(Default)]
@@ -92,6 +135,8 @@ pub(crate) struct Request {
     commands: bool,
     scripts_only: bool,
     named_captures: Vec<String>,
+    named_only: bool,
+    capture_filter: CaptureFilter,
 }
 
 impl Request {
@@ -157,6 +202,14 @@ impl Request {
             && lower.contains("exit code")
             && (lower.contains("rerun") || lower.contains("before and after"));
         (field.is_some() || network || commands).then(|| Self {
+            capture_filter: CaptureFilter::from_prompt(prompt),
+            named_only: lower.contains("only the retained capture")
+                || lower.contains("only the existing network capture")
+                || words.windows(2).any(|w| {
+                    w[0].starts_with('E')
+                        && w[0][1..].bytes().all(|b| b.is_ascii_digit())
+                        && w[1].eq_ignore_ascii_case("only")
+                }),
             named_captures: words
                 .iter()
                 .filter(|w| {
@@ -224,6 +277,18 @@ impl Request {
                 if previous && args["action"] != "network" {
                     continue;
                 }
+                if self.named_only
+                    && self.network
+                    && !self.named_captures.is_empty()
+                    && (args["action"] == "network" || name == "web_fetch")
+                    && !self.named_captures.contains(&obs.id)
+                {
+                    continue;
+                }
+                facts.capture_filter = self
+                    .named_captures
+                    .contains(&obs.id)
+                    .then(|| self.capture_filter.clone());
                 let traffic_start = facts.traffic.len();
                 facts.observe(self.field.as_deref(), &name, &args, &r, &obs.id);
                 if previous {
@@ -469,7 +534,15 @@ impl Facts {
         }
         match a {
             "network" => {
-                if let Ok(page) = crate::network_history::request_rows(&r["result"], 0, 128) {
+                if let Ok(page) = crate::network_history::request_rows(
+                    &r["result"],
+                    0,
+                    if self.capture_filter.is_some() {
+                        usize::MAX
+                    } else {
+                        128
+                    },
+                ) {
                     self.limited |= !page["next_offset"].is_null()
                         || page["capture_entries_omitted"].as_u64().unwrap_or(0) > 0
                         || page["ring_entries_omitted"].as_u64().unwrap_or(0) > 0;
@@ -480,11 +553,21 @@ impl Facts {
                         .filter(|v| v["request_observed"] == true && v["url_complete"] == true)
                     {
                         let url = row["url"].as_str().unwrap_or("");
-                        let js = reqwest::Url::parse(url).ok().is_some_and(|u| {
+                        let parsed = reqwest::Url::parse(url).ok();
+                        let js = parsed.as_ref().is_some_and(|u| {
                             u.path().ends_with(".js") || u.path().ends_with(".mjs")
                         }) || row["mime_type"]
                             .as_str()
                             .is_some_and(|v| v.contains("javascript"));
+                        if self.capture_filter.as_ref().is_some_and(|filter| {
+                            !parsed.as_ref().is_some_and(|u| filter.accepts(u, row, js))
+                        }) {
+                            continue;
+                        }
+                        if self.capture_filter.is_some() && self.traffic.len() >= 128 {
+                            self.limited = true;
+                            break;
+                        }
                         let kind = if js { "script" } else { "other resource" };
                         let status = row["status"]
                             .as_u64()
@@ -640,8 +723,12 @@ mod tests {
         let mut session = crate::session::new(root.path(), "fixture");
         let input = json!({"action":"network"});
         let result = json!({"ok":true,"result":{"entries":[
-            {"event":"request","request_id":"r1","url":"https://test/missing.js"},
-            {"event":"response","request_id":"r1","url":"https://test/missing.js","status":404,"mime_type":"text/html"}
+            {"event":"request","request_id":"favicon","url":"https://test/favicon.ico"},
+            {"event":"response","request_id":"favicon","url":"https://test/favicon.ico","status":404},
+            {"event":"request","request_id":"success","url":"https://test/not-missing.js"},
+            {"event":"response","request_id":"success","url":"https://test/not-missing.js","status":200},
+            {"event":"request","request_id":"r1","url":"https://test/missing.js?v=1"},
+            {"event":"response","request_id":"r1","url":"https://test/missing.js?v=1","status":404,"mime_type":"text/html"}
         ]}});
         session.messages.push(json!({"role":"assistant","tool_calls":[{"id":"capture","function":{"name":"browser","arguments":input.to_string()}}]}));
         let obs = crate::reasoning::observe(1, "browser", &result);
@@ -664,6 +751,23 @@ mod tests {
             named.contains("404") && named.contains("historical capture") && named.contains(&id),
             "{named}"
         );
+        for target in ["missing.js", "the failed JavaScript request"] {
+            let prompt = format!("Using only the retained capture {id}, report the HTTP status and request ID for {target} in one row. Do not open the browser, reload, or read files.");
+            let view = Request::parse(&prompt)
+                .unwrap()
+                .render(&session, 1)
+                .unwrap();
+            assert_eq!(view.lines().count(), 1, "{view}");
+            assert!(
+                view.contains("r1") && view.contains("404") && view.contains(&id),
+                "{view}"
+            );
+        }
+        let absent = Request::parse(&format!("Report HTTP status for absent.js from {id}"))
+            .unwrap()
+            .render(&session, 1)
+            .unwrap();
+        assert!(absent.contains("unverified") && !absent.contains("404"));
     }
 
     #[test]
