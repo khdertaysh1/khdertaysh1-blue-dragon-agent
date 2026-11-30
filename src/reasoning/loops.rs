@@ -27,6 +27,7 @@ pub struct Guard {
     no_reload: bool,
     opened_once: BTreeMap<String, String>,
     saved_responses: std::collections::VecDeque<Value>,
+    unread_responses: std::collections::BTreeSet<String>,
     opened_url: Option<String>,
     network_evidence: Option<String>,
     capture_summary: Option<Value>,
@@ -130,6 +131,8 @@ impl Guard {
                 && result["path"].is_string()
                 && result["path"] == args["path"]
             {
+                self.unread_responses
+                    .insert(result["path"].as_str().unwrap().to_owned());
                 if self.saved_responses.len() == 3 {
                     self.saved_responses.pop_front();
                 }
@@ -137,8 +140,13 @@ impl Guard {
                     "read_ids":[],"request_id":result["request_id"],"source_url":result["source_url"],"http_status":result["http_status"],
                     "saved_bytes":result["bytes"],"sha256_at_save":result["sha256"]}));
             } else if matches!(name, "read_file" | "read_file_window") {
+                if result["content"].is_string() && result["path"] == args["path"] {
+                    if let Some(path) = args["path"].as_str() {
+                        self.unread_responses.remove(path);
+                    }
+                }
                 if let (Some(content), Some(receipt)) = (
-                    result["content"].as_str().filter(|s| !s.is_empty()),
+                    result["content"].as_str(),
                     self.saved_responses
                         .iter_mut()
                         .rev()
@@ -170,6 +178,9 @@ impl Guard {
     }
     pub fn saved_responses(&self) -> &std::collections::VecDeque<Value> {
         &self.saved_responses
+    }
+    pub fn unread_responses(&self) -> &std::collections::BTreeSet<String> {
+        &self.unread_responses
     }
     pub fn file_capture(&self) -> Option<&Value> {
         self.capture_summary.as_ref()
@@ -442,6 +453,31 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unread_responses_survive_excerpt_eviction_and_require_successful_reads() {
+        let mut guard = Guard::default();
+        for path in ["one.js", "two.js", "three.js", "four.js"] {
+            guard.link_evidence("browser", &json!({"action":"save_response","path":path}), "save",
+                &json!({"ok":true,"saved_to_disk":true,"complete_browser_body":true,"storage":"disk","path":path}));
+        }
+        let args = json!({"path":"one.js"});
+        guard.link_evidence(
+            "read_file",
+            &args,
+            "failed",
+            &json!({"ok":false,"error":"failed"}),
+        );
+        assert_eq!(guard.unread_responses().len(), 4);
+        guard.link_evidence(
+            "read_file",
+            &args,
+            "read",
+            &json!({"path":"one.js","content":""}),
+        );
+        assert_eq!(guard.unread_responses().len(), 3);
+        assert!(!guard.unread_responses().contains("one.js"));
+    }
+
     #[test]
     fn saved_body_survives_metadata_reads_and_forbidden_reopen() {
         let prompt = "Read the captured response. Do not reload or fetch a fresh copy.";

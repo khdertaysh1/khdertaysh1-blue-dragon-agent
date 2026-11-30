@@ -91,6 +91,7 @@ pub(crate) struct Request {
     network: bool,
     commands: bool,
     scripts_only: bool,
+    named_captures: Vec<String>,
 }
 
 impl Request {
@@ -140,8 +141,10 @@ impl Request {
                 && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
             (identifier
                 && named
-                && (matches!(next.as_deref(), Some("value" | "field" | "if"))
-                    || prompt.contains(&format!("{w}="))
+                && (matches!(
+                    next.as_deref(),
+                    Some("value" | "field" | "if" | "assignment")
+                ) || prompt.contains(&format!("{w}="))
                     || matches!(previous.as_deref(), Some("field" | "key" | "الحقل" | "حقل"))))
             .then(|| (*w).to_owned())
         });
@@ -154,6 +157,13 @@ impl Request {
             && lower.contains("exit code")
             && (lower.contains("rerun") || lower.contains("before and after"));
         (field.is_some() || network || commands).then(|| Self {
+            named_captures: words
+                .iter()
+                .filter(|w| {
+                    w.len() == 7 && w.starts_with('E') && w[1..].bytes().all(|b| b.is_ascii_digit())
+                })
+                .map(|w| (*w).to_owned())
+                .collect(),
             field,
             network,
             commands,
@@ -163,24 +173,23 @@ impl Request {
 
     pub fn factual_answer(&self, prompt: &str) -> bool {
         let lower = prompt.to_lowercase();
-        (self.field.is_some()
-            || (self.network
-                && ![
-                    "header",
-                    "cookie",
-                    "console",
-                    "quote",
-                    "excerpt",
-                    "thumbnail",
-                    "screenshot",
-                    "coverage",
-                    "expected",
-                    "reason",
-                    "why",
-                    "diagnos",
-                ]
-                .iter()
-                .any(|w| lower.contains(w))))
+        (self.field.is_some() || self.network)
+            && ![
+                "header",
+                "cookie",
+                "console",
+                "quote",
+                "excerpt",
+                "thumbnail",
+                "screenshot",
+                "coverage",
+                "expected",
+                "reason",
+                "why",
+                "diagnos",
+            ]
+            .iter()
+            .any(|w| lower.contains(w))
             && !self.commands
             && ![
                 "explain", "diagnos", "analy", "why ", "fix ", "اشرح", "حلل", "صلح",
@@ -191,11 +200,13 @@ impl Request {
 
     pub fn render(&self, session: &Session, start: usize) -> Option<String> {
         let mut facts = Facts::default();
-        for obs in session
-            .observations
-            .iter()
-            .filter(|o| o.message_index > start)
-        {
+        for obs in &session.observations {
+            let previous = obs.message_index <= start;
+            if previous
+                && !(self.network && obs.tool == "browser" && self.named_captures.contains(&obs.id))
+            {
+                continue;
+            }
             if !matches!(
                 obs.tool.as_str(),
                 "read_file"
@@ -210,7 +221,16 @@ impl Request {
                 continue;
             }
             if let Ok((name, args, r)) = crate::audit::paired_request_for(session, &obs.id) {
+                if previous && args["action"] != "network" {
+                    continue;
+                }
+                let traffic_start = facts.traffic.len();
                 facts.observe(self.field.as_deref(), &name, &args, &r, &obs.id);
+                if previous {
+                    for row in &mut facts.traffic[traffic_start..] {
+                        row.push_str(" (historical capture)");
+                    }
+                }
             }
         }
         let mut lines = Vec::new();
@@ -264,6 +284,11 @@ fn field_fact(key: &str, content: &str, full: bool) -> String {
             .get(key)
             .map_or_else(|| "absent (top-level JSON field)".into(), |v| scalar(v));
     }
+    if content.contains(key) && content.contains("const") && content.len() <= 256 * 1024 {
+        if let Some(value) = declared_string(key, content) {
+            return value;
+        }
+    }
     let mut values = Vec::new();
     for line in content.lines() {
         let line = line.trim();
@@ -293,6 +318,46 @@ fn field_fact(key: &str, content: &str, full: bool) -> String {
         [v] => scalar(&json!(v)),
         _ => "unverified (multiple assignments)".into(),
     }
+}
+
+// Read top-level constant initializers without evaluating the module.
+fn declared_string(key: &str, content: &str) -> Option<String> {
+    use oxc_ast::ast::{Declaration, Expression, Statement, VariableDeclarationKind};
+    let arena = oxc_allocator::Allocator::default();
+    let parsed = oxc_parser::Parser::new(&arena, content, oxc_span::SourceType::mjs()).parse();
+    if parsed.panicked || !parsed.errors.is_empty() {
+        return None;
+    }
+    let mut result = None;
+    for stmt in &parsed.program.body {
+        let decl = match stmt {
+            Statement::VariableDeclaration(v) => v,
+            Statement::ExportNamedDeclaration(export) => match &export.declaration {
+                Some(Declaration::VariableDeclaration(v)) => v,
+                _ => continue,
+            },
+            _ => continue,
+        };
+        for binding in &decl.declarations {
+            if binding
+                .id
+                .get_binding_identifier()
+                .is_none_or(|id| id.name.as_str() != key)
+            {
+                continue;
+            }
+            if result.is_some() {
+                return Some("unverified (multiple declarations)".into());
+            }
+            result = Some(match (&binding.init, decl.kind) {
+                (Some(Expression::StringLiteral(literal)), VariableDeclarationKind::Const) => {
+                    scalar(&json!(literal.value.as_str()))
+                }
+                _ => "unverified (not a literal constant)".into(),
+            });
+        }
+    }
+    result
 }
 
 fn scalar(v: &Value) -> String {
@@ -536,6 +601,22 @@ mod tests {
     }
 
     #[test]
+    fn exported_constants_require_a_literal_initializer() {
+        assert_eq!(
+            field_fact("QA_MARKER", "export const QA_MARKER = 'QA-123';", true),
+            r#""QA-123""#
+        );
+        for source in [
+            "export const QA_MARKER = make();",
+            "const s = \"export const QA_MARKER = 'false';\";",
+        ] {
+            assert!(field_fact("QA_MARKER", source, true).starts_with("unverified"));
+        }
+        let prompt = "Report the exact QA_MARKER assignment and expected amount.";
+        assert!(!Request::parse(prompt).unwrap().factual_answer(prompt));
+    }
+
+    #[test]
     fn independent_file_outcomes_and_coverage() {
         let mut f = Facts::default();
         read(&mut f, "ok.js", "// BUILD_TAG=alpha", "E1");
@@ -553,6 +634,38 @@ mod tests {
         assert!(f.files["partial.js"].contains("unverified"));
         assert!(f.files["blocked.js"].contains("unverified"));
     }
+    #[test]
+    fn only_explicitly_named_older_captures_supply_historical_statuses() {
+        let root = tempfile::tempdir().unwrap();
+        let mut session = crate::session::new(root.path(), "fixture");
+        let input = json!({"action":"network"});
+        let result = json!({"ok":true,"result":{"entries":[
+            {"event":"request","request_id":"r1","url":"https://test/missing.js"},
+            {"event":"response","request_id":"r1","url":"https://test/missing.js","status":404,"mime_type":"text/html"}
+        ]}});
+        session.messages.push(json!({"role":"assistant","tool_calls":[{"id":"capture","function":{"name":"browser","arguments":input.to_string()}}]}));
+        let obs = crate::reasoning::observe(1, "browser", &result);
+        let id = obs.id.clone();
+        session.observations.push(obs);
+        session
+            .messages
+            .push(json!({"role":"tool","tool_call_id":"capture","content":result.to_string()}));
+        let prompt = "Report each JavaScript HTTP status";
+        assert!(Request::parse(prompt)
+            .unwrap()
+            .render(&session, 1)
+            .unwrap()
+            .contains("unverified"));
+        let named = Request::parse(&format!("{prompt} from {id}"))
+            .unwrap()
+            .render(&session, 1)
+            .unwrap();
+        assert!(
+            named.contains("404") && named.contains("historical capture") && named.contains(&id),
+            "{named}"
+        );
+    }
+
     #[test]
     fn status_is_bound_to_request_identity() {
         let mut f = Facts::default();
