@@ -46,6 +46,59 @@ enum Work {
     Prompt(String),
     QueuedPrompt(String),
     Slash(String),
+    PersonalModel(String, String),
+}
+
+const PERSONAL_PROVIDERS: &[(&str, &str)] = &[
+    ("gemini", "Google Gemini"),
+    ("openai", "OpenAI"),
+    ("anthropic", "Anthropic Claude"),
+    ("openrouter", "OpenRouter"),
+];
+
+struct PersonalModel {
+    provider: String,
+    model: String,
+    key: Option<String>,
+    hint: &'static str,
+}
+
+const GEMINI_DEFAULT_MODEL: &str = "gemini-3.5-flash-lite";
+
+impl PersonalModel {
+    fn model_id(&self) -> &str {
+        if self.provider == "gemini" && self.model.is_empty() {
+            GEMINI_DEFAULT_MODEL
+        } else {
+            &self.model
+        }
+    }
+
+    fn input(&mut self) -> &mut String {
+        self.key.as_mut().unwrap_or(&mut self.model)
+    }
+
+    fn append(&mut self, text: &str) {
+        if self.key.is_none()
+            && ["AQ.", "AIza", "sk-", "sk_"]
+                .iter()
+                .any(|prefix| format!("{}{}", self.model, text).starts_with(prefix))
+        {
+            self.model.clear();
+            self.hint = "That looks like an API key. Enter the model ID first.";
+            return;
+        }
+        let input = self.input();
+        if input.len() + text.len() > 4096
+            || text.chars().any(char::is_whitespace)
+            || text.chars().any(char::is_control)
+        {
+            self.hint = "Paste one value without spaces or line breaks.";
+            return;
+        }
+        input.push_str(text);
+        self.hint = "";
+    }
 }
 
 struct ModelPicker {
@@ -88,6 +141,7 @@ struct Screen {
     followups: std::collections::VecDeque<String>,
     approval: Option<ApprovalRequest>,
     quota_reply: Option<mpsc::Sender<String>>,
+    personal: Option<PersonalModel>,
     picker: Option<ModelPicker>,
     approval_scroll: u16,
     scroll_up: usize,
@@ -112,13 +166,14 @@ impl Screen {
             motion_clock: std::time::Instant::now(),
             lines: vec![
                 "Blue Dragon interactive terminal".into(),
-                "Enter a coding task, or use /help. Nothing is modified without approval.".into(),
+                "Enter a coding task, or use /help. Workspace text edits are automatic in writable sessions.".into(),
             ],
             input: String::new(),
             busy: false,
             followups: Default::default(),
             approval: None,
             quota_reply: None,
+            personal: None,
             picker: None,
             approval_scroll: 0,
             scroll_up: 0,
@@ -236,7 +291,7 @@ impl Screen {
         if text == "/help" {
             self.log(
                 "System:",
-                "Commands: /help /steps /scope [allow URL read|interact|mutate ACCOUNT|clear] /coverage /audit-report /browser [status|start|pair|attach PORT|launch|stop] /rotation /compact /context /findings /jobs [ID|cancel ID] /memory [query|forget ID] /checks /mission /models /model [PROVIDER MODEL] /clear /exit /map /symbol NAME [PATH] /status /diff /session /checkpoint /skills /skill <name> /plan /report /saved-files /resume-file ID [task] /review-file PATH /review-response REQUEST PATH /resume-review /inventory EVIDENCE_ID [OFFSET] /swarm PATH | TASK /swarm auto PATH | TASK /swarm fix PATH | JSON_ARGV | TASK /swarm status /httpflow EVIDENCE_ID [OFFSET] /desktop open PATH /websearch WORDS /clipboard copy TEXT|paste /sessions [WORDS] /sessions search WORDS /conversation-search WORDS /network EVIDENCE_ID [REQUEST_ID|*|--rows] [OFFSET] /tool-result EVIDENCE_ID /mcp [prompts SERVER|prompt SERVER NAME] /connect <name> /doctor. Ctrl+T opens model selection; Ctrl+C cancels; Esc exits.",
+                "Commands: /help /steps /scope [allow URL read|interact|mutate ACCOUNT|clear] /coverage /audit-report /browser [status|start|pair|attach PORT|launch|stop] /rotation /compact /context /findings /jobs [ID|cancel ID] /memory [query|forget ID] /checks /mission /models /model [PROVIDER MODEL] /clear /exit /map /symbol NAME [PATH] /status /diff /session /checkpoint /skills /skill <name> /plan /report /saved-files /resume-file ID [task] /review-file PATH /review-response REQUEST PATH /resume-review /inventory EVIDENCE_ID [OFFSET] /swarm PATH | TASK /swarm resume REVIEWER_ID /swarm auto PATH | TASK /swarm fix PATH | JSON_ARGV | TASK /swarm status /dag TASKS.json /critic /diagnostics SOURCE | REPORT.json /openapi-diff BEFORE.json | AFTER.json /httpflow EVIDENCE_ID [OFFSET] /desktop open PATH /websearch WORDS /clipboard copy TEXT|paste /sessions [WORDS] /sessions search WORDS /conversation-search WORDS /network EVIDENCE_ID [REQUEST_ID|*|--rows] [OFFSET] /tool-result EVIDENCE_ID /mcp [prompts SERVER|prompt SERVER NAME] /connect <name> /doctor. Ctrl+T opens model selection; Ctrl+C cancels; Esc exits.",
             );
             self.reveal_from = Some(self.lines.len() - 1);
             return;
@@ -458,6 +513,9 @@ pub fn run(
                 return;
             }
         };
+        if !read_only {
+            agent.enable_interactive_workspace_edits();
+        }
         let stop = cancellation.clone();
         agent.quota_picker = Box::new(move |choices| {
             let (reply, rx) = mpsc::channel();
@@ -488,6 +546,11 @@ pub fn run(
             let result = match work {
                 Work::Prompt(prompt) => agent.terminal_task(&prompt, false),
                 Work::QueuedPrompt(prompt) => agent.terminal_task(&prompt, true),
+                Work::PersonalModel(model, key) => agent
+                    .select_model_with_key(&model, Some(key))
+                    .map(|notice| {
+                        let _ = message_tx.send(AgentEvent::Notice(notice));
+                    }),
                 Work::Slash(line) => run_slash(&mut agent, &message_tx, &line),
             };
             let status = result.map_err(|error| format!("{error:#}"));
@@ -542,7 +605,7 @@ pub fn run(
                         selected: 0,
                     });
                     app.status =
-                        "Choose free model: arrows, type to filter, Enter select, Esc close".into();
+                        "Choose model: arrows, type to filter, Enter select, Esc close".into();
                 }
                 AgentEvent::Notice(text) => app.log("System:", &text),
                 AgentEvent::Model(model) => app.model = model,
@@ -634,6 +697,52 @@ pub fn run(
             continue;
         }
         let event = event::read()?;
+        if let Some(form) = &mut app.personal {
+            match event {
+                Event::Paste(text) => form.append(text.trim()),
+                Event::Key(k) if k.kind == KeyEventKind::Press => match k.code {
+                    KeyCode::Esc => {
+                        app.personal = None;
+                        app.status = "Ready".into();
+                    }
+                    KeyCode::Backspace => {
+                        form.input().pop();
+                    }
+                    KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => {
+                        form.append(&c.to_string())
+                    }
+                    KeyCode::Enter
+                        if form.key.is_none()
+                            && !form.model_id().is_empty()
+                            && !form.model.chars().any(char::is_whitespace)
+                            && form.model.len() <= 200 =>
+                    {
+                        form.hint = "";
+                        form.key = Some(String::new());
+                    }
+                    KeyCode::Enter if form.key.is_none() => {
+                        form.hint = "Enter a model ID (1 to 200 characters).";
+                    }
+                    KeyCode::Enter if form.key.as_ref().is_some_and(|k| !k.trim().is_empty()) => {
+                        let form = app.personal.take().unwrap();
+                        work_tx
+                            .send(Work::PersonalModel(
+                                format!("{} {}", form.provider, form.model_id()),
+                                form.key.unwrap(),
+                            ))
+                            .map_err(|_| anyhow::anyhow!("Model selection worker stopped"))?;
+                        app.busy = true;
+                        app.status = "Selecting model".into();
+                    }
+                    KeyCode::Enter => {
+                        form.hint = "The key field is empty. Paste your API key here."
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+            continue;
+        }
         if let Event::Paste(text) = &event {
             if let Some(picker) = &mut app.picker {
                 picker.query.extend(
@@ -704,6 +813,15 @@ pub fn run(
                         if let Some(reply) = app.quota_reply.take() {
                             let _ = reply.send(id);
                             app.status = "Continuing with selected model".into();
+                            continue;
+                        }
+                        if PERSONAL_PROVIDERS.iter().any(|(p, _)| *p == id) {
+                            app.personal = Some(PersonalModel {
+                                provider: id,
+                                model: String::new(),
+                                key: None,
+                                hint: "",
+                            });
                             continue;
                         }
                         app.cancelled
@@ -811,7 +929,19 @@ pub(crate) fn run_slash(
     line: &str,
 ) -> Result<()> {
     if matches!(line, "/model" | "/models" | "/models refresh") {
-        let (mut choices, source) = agent.kilo_models(line == "/models refresh")?;
+        let (mut choices, source) = agent
+            .kilo_models(line == "/models refresh")
+            .unwrap_or_else(|_| (Vec::new(), "Kilo catalog unavailable".into()));
+        for &(id, name) in PERSONAL_PROVIDERS.iter().rev() {
+            choices.insert(
+                0,
+                crate::models::ModelChoice {
+                    id: id.into(),
+                    name: format!("{name} · personal API key"),
+                    context_length: 0,
+                },
+            );
+        }
         choices.push(crate::models::ModelChoice {
             id: crate::models::FREE_MODEL.into(),
             name: "JarvisClaw automatic route".into(),
@@ -1189,6 +1319,35 @@ fn draw(frame: &mut Frame<'_>, app: &mut Screen) {
         outer[3],
     );
 
+    if let Some(form) = &app.personal {
+        let popup = center(frame.area(), 94, 35);
+        frame.render_widget(Clear, popup);
+        let text = match &form.key {
+            None if form.provider == "gemini" && form.model.is_empty() => format!(
+                "Gemini model: {GEMINI_DEFAULT_MODEL}\nEnter to use this model, or type another model ID.\nNext: hidden API key · Esc to cancel"
+            ),
+            None => format!(
+                "{} model ID\n{}\nEnter to continue · Esc to cancel",
+                form.provider, form.model
+            ),
+            Some(key) => format!(
+                "API key for {} / {} (session only)\n{}\nEnter to connect · Esc to cancel",
+                form.provider,
+                form.model_id(),
+                "*".repeat(key.len().min(24))
+            ),
+        };
+        frame.render_widget(
+            Paragraph::new(if form.hint.is_empty() {
+                text
+            } else {
+                format!("{}\n{}", form.hint, text)
+            })
+            .wrap(Wrap { trim: false })
+            .block(panel(" Personal model ")),
+            popup,
+        );
+    }
     if let Some(picker) = &app.picker {
         let popup = center(frame.area(), 94, 90);
         frame.render_widget(Clear, popup);
@@ -1203,11 +1362,7 @@ fn draw(frame: &mut Frame<'_>, app: &mut Screen) {
         frame.render_widget(
             Paragraph::new(format!("Filter: {}\n{}", picker.query, picker.source))
                 .wrap(Wrap { trim: false })
-                .block(
-                    Block::default()
-                        .title(" BLUE FREE MODELS ")
-                        .borders(Borders::ALL),
-                )
+                .block(Block::default().title(" MODELS ").borders(Borders::ALL))
                 .style(Style::default().fg(BLUE)),
             regions[0],
         );
@@ -1517,7 +1672,7 @@ mod tests {
                 .iter()
                 .map(|c| c.symbol())
                 .collect::<String>();
-            assert!(text.contains("FREE MODELS"));
+            assert!(text.contains("MODELS"));
             assert!(text.contains("Liquid Code"));
         }
     }

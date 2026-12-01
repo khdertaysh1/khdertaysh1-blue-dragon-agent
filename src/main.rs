@@ -13,6 +13,7 @@ mod edit_proposals;
 mod exact_file;
 mod file_receipts;
 mod file_review;
+mod gallery_review;
 mod gui;
 mod intelligence;
 mod jobs;
@@ -24,6 +25,7 @@ mod mcp_protocol;
 mod mission;
 mod models;
 mod network_history;
+mod observed_report;
 mod operator;
 mod plan;
 mod project;
@@ -34,6 +36,7 @@ mod provider_diagnostics;
 mod provider_traffic;
 mod reasoning;
 mod report_quotes;
+mod review_mcp;
 mod rotation;
 mod saved_file;
 mod scope;
@@ -54,6 +57,7 @@ mod tools;
 mod tui;
 mod tui_text;
 mod vision;
+mod workspace_review;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -153,6 +157,8 @@ enum Command {
     },
     /// Start conversational agent with interactive approval prompts
     Chat,
+    /// Serve offline JSON review tools to an MCP client over stdio
+    ReviewMcp,
     /// Serve an editor over Agent Client Protocol v1 (JSON-RPC on stdio)
     Acp,
     /// Full-screen terminal with live answers and per-action approvals
@@ -249,6 +255,9 @@ fn run() -> Result<()> {
             anyhow::bail!("Unknown command. Use blue-dragon inspect https://example.com or paste a URL in chat/TUI.");
         }
     }
+    if matches!(args.command, Some(Command::ReviewMcp)) {
+        return review_mcp::serve(io::stdin().lock(), io::stdout().lock());
+    }
     let home = config::app_home()?;
     match &args.command {
         Some(Command::BrowserBridge { port }) => {
@@ -290,7 +299,9 @@ fn run() -> Result<()> {
         Some(models::Selection::new(provider, args.model.as_deref())?)
     } else if let Some(mut saved) = models::load(&home)? {
         if let Some(model) = args.model.as_deref() {
+            let slot = saved.key_slot;
             saved = models::Selection::new(&saved.provider, Some(model))?;
+            saved.key_slot = slot;
         }
         Some(saved)
     } else {
@@ -317,6 +328,18 @@ fn run() -> Result<()> {
         .or(args.model)
         .unwrap_or_else(|| models::KILO_MODEL.into());
     let mut settings = Settings::new(root, base, model)?;
+    settings.api_key = if let Some(s) = &selection {
+        s.credential()?
+    } else if std::env::var("BLUE_DRAGON_KEY_ENDPOINT").ok().as_deref()
+        == Some(settings.base_url.as_str())
+    {
+        Some(
+            std::env::var("BLUE_DRAGON_API_KEY")
+                .context("Set BLUE_DRAGON_API_KEY for the bound endpoint")?,
+        )
+    } else {
+        None
+    };
     settings.mcp_config = args.mcp_config;
     settings.stream = !args.no_stream;
     settings.free_rotation = !args.no_rotation;
@@ -497,7 +520,7 @@ fn run() -> Result<()> {
                         match text {
                             "/exit" | "/quit" => break,
                             "/help" => {
-                                println!("/help /audit-report /coverage /scope [allow URL read|interact|mutate ACCOUNT|clear] /browser [status|start|pair|attach PORT|launch|stop] /rotation /compact /context /findings /jobs [ID|cancel ID] /memory [query|forget ID] /checks /mission /models /model [PROVIDER MODEL] /exit /session /checkpoint /diff /status /map /symbol NAME [PATH] /skills /skill <name> /plan /report /saved-files /resume-file ID [task] /review-file PATH /review-response REQUEST PATH /resume-review /inventory EVIDENCE_ID [OFFSET] /swarm PATH | TASK /swarm auto PATH | TASK /swarm fix PATH | JSON_ARGV | TASK /swarm status /httpflow EVIDENCE_ID [OFFSET] /desktop open PATH /websearch WORDS /clipboard copy TEXT|paste /sessions [WORDS] /sessions search WORDS /conversation-search WORDS /network EVIDENCE_ID [REQUEST_ID|*|--rows] [OFFSET] /tool-result EVIDENCE_ID /mcp [prompts SERVER|prompt SERVER NAME] /connect <name> /doctor — or enter a task");
+                                println!("/help /audit-report /coverage /scope [allow URL read|interact|mutate ACCOUNT|clear] /browser [status|start|pair|attach PORT|launch|stop] /rotation /compact /context /findings /jobs [ID|cancel ID] /memory [query|forget ID] /checks /mission /models /model [PROVIDER MODEL] /exit /session /checkpoint /diff /status /map /symbol NAME [PATH] /skills /skill <name> /plan /report /saved-files /resume-file ID [task] /review-file PATH /review-response REQUEST PATH /resume-review /inventory EVIDENCE_ID [OFFSET] /swarm PATH | TASK /swarm resume REVIEWER_ID /swarm auto PATH | TASK /swarm fix PATH | JSON_ARGV | TASK /swarm status /dag TASKS.json /critic /diagnostics SOURCE | REPORT.json /openapi-diff BEFORE.json | AFTER.json /httpflow EVIDENCE_ID [OFFSET] /desktop open PATH /websearch WORDS /clipboard copy TEXT|paste /sessions [WORDS] /sessions search WORDS /conversation-search WORDS /network EVIDENCE_ID [REQUEST_ID|*|--rows] [OFFSET] /tool-result EVIDENCE_ID /mcp [prompts SERVER|prompt SERVER NAME] /connect <name> /doctor — or enter a task");
                                 continue;
                             }
                             "/model" | "/models" => {

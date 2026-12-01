@@ -48,22 +48,17 @@ def trial(binary,interface,decision='y',long=False,stale=False,edit_arabic=False
    if long:task+='\n'+(('تفصيل عربي English '+'x'*50+' ')*85).rstrip()
    if task_steps:
     os.write(master,b'Write a small test in test_sample.py, then run python3 -m unittest test_sample.\r')
-    wait(lambda:contains_styled_text(out,b'APPROVAL REQUIRED'));assert not packets
+    wait(lambda:contains_styled_text(out,b'APPROVAL REQUIRED'));assert len(packets)==3 and (work/'test_sample.py').is_file()
     os.write(master,b'y')
     wait(lambda:contains_styled_text(out,b'Completed sample verification'))
     assert len(packets)==4 and (work/'test_sample.py').is_file()
     observed=[json.loads(m['content']) for m in packets[-1]['messages'] if m['role']=='tool']
     assert any(r.get('exit_code')==0 for r in observed),observed
     pump(.2);out.clear()
-    os.write(master,b'Repeat that task.\r')
-    wait(lambda:contains_styled_text(out,b'APPROVAL REQUIRED'))
-    os.write(master,b'n')
-    wait(lambda:contains_styled_text(out,b'Task declined before execution'))
-    assert len(packets)==4
     os.write(master,b'\x03')
     wait(lambda:proc.poll() is not None)
     assert termios.tcgetattr(slave)==before
-    return {'task_approval_count':1,'test_command_exit':0,'next_task_denied_before_model':True}
+    return {'task_approval_count':0,'command_approval_count':1,'test_command_exit':0}
    if edit_arabic:
     # Type a marked Arabic word, erase the final grapheme, move right in RTL, then insert.
     os.write(master,'سَلامُ'.encode()+b'\x7f\x1b[C'+'م'.encode()+b'\r')
@@ -72,9 +67,7 @@ def trial(binary,interface,decision='y',long=False,stale=False,edit_arabic=False
     os.write(master,b'\x1b[200~'+task.encode()+b'\x1b[201~\r'+(b'y\r' if stale else b''))
    wait(lambda:b'APPROVAL REQUIRED' in out if interface=='chat' else contains_styled_text(out,b'APPROVAL'))
    if interface=='tui':
-    pump(.2);assert not packets and not (work/'executed').exists()
-    os.write(master,b'\r');pump(.2);assert not packets, 'Enter must not approve task'
-    os.write(master,b'y');wait(lambda:contains_styled_text(out,b'shell_expansion'))
+    wait(lambda:contains_styled_text(out,b'APPROVAL REQUIRED'))
    pump(.3);assert len(packets)==1 and not (work/'executed').exists(),'No execution or approval from stale input'
    assert task in [m.get('content') for m in packets[0]['messages'] if m['role']=='user']
    os.write(master,b'\r');pump(.2);assert len(packets)==1 and not (work/'executed').exists(),'Enter must wait'

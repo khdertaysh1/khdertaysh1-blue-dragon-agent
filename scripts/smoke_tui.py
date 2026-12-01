@@ -47,7 +47,7 @@ try:
         assert os.path.isfile(os.path.join(home, "model.json")), "Model selection was not saved"
 
         os.write(master, b"/models\r")
-        wait_for(b"FREE MODELS")
+        wait_for(b"MODELS")
         # Select a concrete keyless model through the actual terminal modal.
         os.write(master, b"lfm")
         os.write(master, b"\r")
@@ -63,6 +63,24 @@ try:
             if select.select([master], [], [], 0.05)[0]:
                 captured.extend(os.read(master, 65536))
         assert selected == "liquid/lfm-3-1.7b:free", selected
+        captured.clear()
+        os.write(master, b"/models\r")
+        wait_for(b"MODELS")
+        os.write(master, b"gemini\r")
+        wait_for(b"Personal model")
+        os.write(master, b"\x1b[200~AQ.fixture-example\x1b[201~")
+        wait_for(b"looks")
+        assert b"AQ.fixture-example" not in captured
+        os.write(master, b"\r")
+        wait_for(b"gemini-3.5-flash-lite")
+        wait_for(b"API")
+        os.write(master, b"\r")
+        wait_for(b"empty")
+        os.write(master, b"\x1b[200~fixture-secret-123456\x1b[201~\r")
+        wait_for(b"Selected gemini-3.5-flash-lite")
+        assert b"fixture-secret-123456" not in captured
+        assert all(b"fixture-secret-123456" not in f.read_bytes()
+                   for f in Path(home).rglob("*") if f.is_file())
         os.write(master, b"/exit\r")
         code, exit_seconds = wait_exit(process, master, captured, seconds=5)
         assert code == 0, f"TUI exit code {code}; tail={bytes(captured[-4096:])!r}"
