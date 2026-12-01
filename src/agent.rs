@@ -694,9 +694,52 @@ impl Agent {
             json!({"tool":tool,"evidence_id":id,"historical":true,"actions_replayed":0,"provider_requests":0,"outcome":if tool=="run_command" || result["category"]=="invalid_arguments" {crate::tool_arguments::summary(&crate::tool_arguments::diagnostic_view(&tool, &result))}else{"Historical result; arbitrary strings redacted".into()},"original_arguments":crate::tool_arguments::private_argument_view(&original),"original_argument_shape":crate::tool_arguments::argument_shape(&tool, &original),"native_action":crate::tool_arguments::native_action(&tool, &original),"result":diagnostic,"redaction":"User string values omitted, including commands, URLs, tokens and stdout. Only fixed diagnostic vocabulary and native schema paths may be displayed; structure, lengths and numeric/bool results retained. Original private session is unchanged."}),
         )
     }
-    pub fn operator_command(&self, line: &str) -> Result<Value> {
+    pub fn operator_command(&mut self, line: &str) -> Result<Value> {
         let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
+        if command == "/critic" {
+            anyhow::ensure!(args.is_empty(), "Use /critic");
+            self.code_index.refresh(&self.settings.root)?;
+            return Ok(crate::workspace_review::critic(
+                self.check_status(),
+                &self.session.plan,
+            ));
+        }
+        if command == "/dag" {
+            let file = self.tools.read_file(args)?;
+            return crate::workspace_review::schedule(serde_json::from_str(
+                file["content"].as_str().context("Expected a task file")?,
+            )?);
+        }
+        if command == "/diagnostics" {
+            let (source, report) = args
+                .split_once('|')
+                .context("Use /diagnostics SOURCE | REPORT.json")?;
+            let path = self.tools.local_file_path(source.trim())?;
+            let body = self.tools.read_file(source.trim())?;
+            let record = self.tools.read_file(report.trim())?;
+            return crate::workspace_review::diagnostics(
+                &self.settings.root,
+                &path,
+                body["content"].as_str().context("Missing source text")?,
+                &serde_json::from_str(
+                    record["content"]
+                        .as_str()
+                        .context("Missing diagnostic record")?,
+                )?,
+            );
+        }
+        if command == "/openapi-diff" {
+            let (before, after) = args
+                .split_once('|')
+                .context("Use /openapi-diff BEFORE.json | AFTER.json")?;
+            let read = |path: &str| -> Result<Value> {
+                let file = self.tools.read_file(path.trim())?;
+                serde_json::from_str(file["content"].as_str().context("Missing file text")?)
+                    .with_context(|| format!("Invalid JSON in {}", path.trim()))
+            };
+            return crate::workspace_review::compare(&read(before)?, &read(after)?);
+        }
         if command == "/httpflow" {
             let mut parts = args.split_whitespace();
             let evidence = parts.next().context("Use /httpflow EVIDENCE_ID [OFFSET]")?;

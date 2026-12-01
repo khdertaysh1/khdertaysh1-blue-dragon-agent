@@ -10,7 +10,17 @@ const LIMIT: usize = 64 * 1024;
 pub fn matches(line: &str) -> bool {
     matches!(
         line.split_whitespace().next(),
-        Some("/clipboard" | "/websearch" | "/desktop" | "/httpflow" | "/swarm")
+        Some(
+            "/dag"
+                | "/critic"
+                | "/openapi-diff"
+                | "/diagnostics"
+                | "/clipboard"
+                | "/websearch"
+                | "/desktop"
+                | "/httpflow"
+                | "/swarm"
+        )
     )
 }
 

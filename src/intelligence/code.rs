@@ -147,7 +147,7 @@ fn grammar(path: &str) -> Option<(&'static str, Language)> {
         _ => None,
     }
 }
-fn parse(path: &str, body: &str) -> Result<(String, Vec<Item>, bool, bool, bool)> {
+pub(crate) fn parse(path: &str, body: &str) -> Result<(String, Vec<Item>, bool, bool, bool)> {
     let Some((language, grammar)) = grammar(path) else {
         return Ok(("text".into(), Vec::new(), false, false, false));
     };

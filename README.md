@@ -93,3 +93,12 @@ For a 30-turn continuity trial on a Termux device, run `python scripts/accept_co
 In `/swarm fix`, test and implementation workers can edit existing files and create tests inside assigned directories in detached Git checkouts. The parent tests the pinned changes in an integration checkout and presents the combined diff for one journaled workspace application. A stale base, overlapping changes, or a combined proposal beyond the bounded edit limits stops integration before the project write.
 
 Local code search caches a per-file inverted term index alongside Tree-sitter. Changed content rebuilds that file's postings. Set `BLUE_DRAGON_INDEX_SCALE=2` to double the default 500-file / 12 MB scan budget. Supported scale factors are 1 through 4. Each search reports the coverage it actually achieved.
+
+### Local review commands in chat and Termux
+
+- `/critic` refreshes the bounded workspace index and reviews declared checks and plan steps for missing, limited or stale evidence.
+- `/openapi-diff BEFORE.json | AFTER.json` lists added, removed and changed inline HTTP operation objects in two local OpenAPI 3.x JSON files. It does not resolve shared components or classify compatibility.
+- `/diagnostics SOURCE | REPORT.json` maps a saved LSP publishDiagnostics notification or a single rustc/Cargo JSON diagnostic to the enclosing source declaration by line. The result identifies the current source hash. The diagnostic may describe an older version.
+- `/dag TASKS.json` validates a local dependency plan and shows its layers and ready tasks. For example, `[{"id":"build","completed":true},{"id":"test","depends_on":["build"]}]` makes `test` ready. Completion flags are supplied by the user. This command schedules no processes.
+
+MCP clients can launch `blue-dragon review-mcp` over stdio to call `compare_openapi` and `plan_dependencies` on JSON values supplied by the client. Both tools operate in memory.

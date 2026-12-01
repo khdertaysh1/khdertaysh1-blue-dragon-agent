@@ -36,6 +36,7 @@ mod provider_diagnostics;
 mod provider_traffic;
 mod reasoning;
 mod report_quotes;
+mod review_mcp;
 mod rotation;
 mod saved_file;
 mod scope;
@@ -56,6 +57,7 @@ mod tools;
 mod tui;
 mod tui_text;
 mod vision;
+mod workspace_review;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -155,6 +157,8 @@ enum Command {
     },
     /// Start conversational agent with interactive approval prompts
     Chat,
+    /// Serve offline JSON review tools to an MCP client over stdio
+    ReviewMcp,
     /// Serve an editor over Agent Client Protocol v1 (JSON-RPC on stdio)
     Acp,
     /// Full-screen terminal with live answers and per-action approvals
@@ -250,6 +254,9 @@ fn run() -> Result<()> {
         if words.len() != 1 || browser::inspection::bare_url(&words[0]).is_none() {
             anyhow::bail!("Unknown command. Use blue-dragon inspect https://example.com or paste a URL in chat/TUI.");
         }
+    }
+    if matches!(args.command, Some(Command::ReviewMcp)) {
+        return review_mcp::serve(io::stdin().lock(), io::stdout().lock());
     }
     let home = config::app_home()?;
     match &args.command {
@@ -513,7 +520,7 @@ fn run() -> Result<()> {
                         match text {
                             "/exit" | "/quit" => break,
                             "/help" => {
-                                println!("/help /audit-report /coverage /scope [allow URL read|interact|mutate ACCOUNT|clear] /browser [status|start|pair|attach PORT|launch|stop] /rotation /compact /context /findings /jobs [ID|cancel ID] /memory [query|forget ID] /checks /mission /models /model [PROVIDER MODEL] /exit /session /checkpoint /diff /status /map /symbol NAME [PATH] /skills /skill <name> /plan /report /saved-files /resume-file ID [task] /review-file PATH /review-response REQUEST PATH /resume-review /inventory EVIDENCE_ID [OFFSET] /swarm PATH | TASK /swarm resume REVIEWER_ID /swarm auto PATH | TASK /swarm fix PATH | JSON_ARGV | TASK /swarm status /httpflow EVIDENCE_ID [OFFSET] /desktop open PATH /websearch WORDS /clipboard copy TEXT|paste /sessions [WORDS] /sessions search WORDS /conversation-search WORDS /network EVIDENCE_ID [REQUEST_ID|*|--rows] [OFFSET] /tool-result EVIDENCE_ID /mcp [prompts SERVER|prompt SERVER NAME] /connect <name> /doctor — or enter a task");
+                                println!("/help /audit-report /coverage /scope [allow URL read|interact|mutate ACCOUNT|clear] /browser [status|start|pair|attach PORT|launch|stop] /rotation /compact /context /findings /jobs [ID|cancel ID] /memory [query|forget ID] /checks /mission /models /model [PROVIDER MODEL] /exit /session /checkpoint /diff /status /map /symbol NAME [PATH] /skills /skill <name> /plan /report /saved-files /resume-file ID [task] /review-file PATH /review-response REQUEST PATH /resume-review /inventory EVIDENCE_ID [OFFSET] /swarm PATH | TASK /swarm resume REVIEWER_ID /swarm auto PATH | TASK /swarm fix PATH | JSON_ARGV | TASK /swarm status /dag TASKS.json /critic /diagnostics SOURCE | REPORT.json /openapi-diff BEFORE.json | AFTER.json /httpflow EVIDENCE_ID [OFFSET] /desktop open PATH /websearch WORDS /clipboard copy TEXT|paste /sessions [WORDS] /sessions search WORDS /conversation-search WORDS /network EVIDENCE_ID [REQUEST_ID|*|--rows] [OFFSET] /tool-result EVIDENCE_ID /mcp [prompts SERVER|prompt SERVER NAME] /connect <name> /doctor — or enter a task");
                                 continue;
                             }
                             "/model" | "/models" => {
